@@ -1,0 +1,87 @@
+"""Read-only page builders for the six-page ReviewCare prototype."""
+from urllib.parse import quote
+
+from storage import PLATFORMS
+from ui import badge, h, review_link, review_row, table
+
+
+def dashboard(db):
+    counts = db.execute("""SELECT count(*) total,
+        sum(CASE WHEN date(created_at)=date('now','localtime') THEN 1 ELSE 0 END) today,
+        sum(CASE WHEN needs_human=1 AND status!='已解决' THEN 1 ELSE 0 END) pending,
+        sum(CASE WHEN urgent=1 AND status!='已解决' THEN 1 ELSE 0 END) urgent,
+        sum(CASE WHEN draft!='' AND approved_reply='' THEN 1 ELSE 0 END) replies
+        FROM reviews""").fetchone()
+    metrics = (("今日新评价", counts["today"] or 0), ("待人工处理", counts["pending"] or 0),
+               ("紧急投诉", counts["urgent"] or 0), ("回复待确认", counts["replies"] or 0))
+    cards = "".join(f'<div class="card{" urgent" if label == "紧急投诉" else ""}"><small>{label}</small><strong>{value}</strong></div>' for label, value in metrics)
+    rows = db.execute("SELECT * FROM reviews ORDER BY id DESC LIMIT 5").fetchall()
+    issues = db.execute("SELECT issues,count(*) n FROM reviews WHERE issues!='' GROUP BY issues ORDER BY n DESC LIMIT 5").fetchall()
+    maximum = max((row["n"] for row in issues), default=1)
+    bars = "".join(f'<div class="barrow"><span>{h(row["issues"][:8])}</span><div class="bar"><span style="width:{round(row["n"]/maximum*100)}%"></span></div><b>{row["n"]}</b></div>' for row in issues)
+    return f'<div class="cards">{cards}</div><div class="columns"><section class="panel"><h2>最新评价</h2>{"".join(review_row(row) for row in rows) or "<div class=empty>还没有评价。前往评价收件箱导入。</div>"}<div class="actions"><a class="button secondary" href="/inbox">查看全部评价</a></div></section><section class="panel"><h2>问题概览</h2>{bars or "<div class=empty>导入评价后显示问题分布。</div>"}<p class="note">统计来自本地记录；回复发送与问题解决分开跟踪。</p></section></div>'
+
+
+def inbox(db, query):
+    platform = query.get("platform", [""])[0]
+    sentiment = query.get("sentiment", [""])[0]
+    where, args = [], []
+    if platform in PLATFORMS:
+        where.append("platform=?"); args.append(platform)
+    if sentiment in ("好评", "差评", "中性", "褒贬混合", "无法判断"):
+        where.append("sentiment=?"); args.append(sentiment)
+    sql = "SELECT * FROM reviews" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT 100"
+    rows = db.execute(sql, args).fetchall()
+    platform_options = '<option value="">全部平台</option>' + "".join(f'<option value="{h(p)}" {"selected" if p == platform else ""}>{h(p)}</option>' for p in PLATFORMS)
+    sentiment_options = '<option value="">全部情绪</option>' + "".join(f'<option {"selected" if s == sentiment else ""}>{s}</option>' for s in ("好评", "差评", "中性", "褒贬混合", "无法判断"))
+    filters = f'<div class="toolbar"><form method="get" action="/inbox"><label>平台<select name="platform">{platform_options}</select></label><label>情绪<select name="sentiment">{sentiment_options}</select></label><button>筛选</button></form></div>'
+    options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
+    add = f'''<section class="panel"><h2>录入评价</h2><p class="note">平台接口尚未接入，当前通过文字、图片或 CSV 导入。</p><form method="post" action="/add" enctype="multipart/form-data"><div class="form-grid"><label>平台<select name="platform">{options}</select></label><label>店铺或账号<input name="shop" value="课堂模拟店铺" required></label><label>评价编号<input name="review_id" required></label><label>商品编号<input name="product_id"></label></div><label>评价文字<textarea name="text" rows="3"></textarea></label><label>图片（最多 4 张，单张不超过 5 MB）<input name="images" type="file" accept=".jpg,.jpeg,.png" multiple></label><button>分析并保存</button></form><h3>批量导入 CSV</h3><p class="note">需包含 platform、shop、review_id、text 列；批量导入使用演示规则。</p><form method="post" action="/import" enctype="multipart/form-data"><div class="actions"><input type="file" name="csv" accept=".csv" required><button>导入</button></div></form></section>'''
+    return f'<div class="stack"><section class="panel"><h2>评价列表</h2>{filters}{"".join(review_row(row) for row in rows) or "<div class=empty>当前筛选条件下暂无评价。</div>"}</section>{add}</div>'
+
+
+def replies(db):
+    candidates = db.execute("SELECT * FROM reviews WHERE needs_human=0 AND draft!='' AND send_status!='模拟已发送' ORDER BY id DESC LIMIT 50").fetchall()
+    review = db.execute("SELECT * FROM reviews WHERE needs_human=1 AND draft!='' AND approved_reply='' ORDER BY urgent DESC,id DESC LIMIT 50").fetchall()
+    approved = db.execute("SELECT * FROM reviews WHERE approved_reply!='' ORDER BY id DESC LIMIT 50").fetchall()
+    return f'''<div class="message">当前没有平台发送接口。这里的“可自动回复”只表示内容符合初步条件，仍需按平台规则核对；不会真正发布。</div><div class="stack"><section class="panel"><h2>常规回复候选 · {len(candidates)}</h2><p class="note">简单好评等候选。企业确认模板和平台权限后，才可启用自动发送。</p>{"".join(review_row(row) for row in candidates) or "<div class=empty>暂无候选回复。</div>"}</section><section class="panel"><h2>待人工确认 · {len(review)}</h2>{"".join(review_row(row) for row in review) or "<div class=empty>暂无待确认草稿。</div>"}</section><section class="panel"><h2>已审核，待人工发布 · {len(approved)}</h2>{"".join(review_row(row) for row in approved) or "<div class=empty>暂无已审核回复。</div>"}</section></div>'''
+
+
+def todo(db):
+    rows = db.execute("SELECT * FROM reviews WHERE needs_human=1 AND status!='已解决' ORDER BY urgent DESC,id DESC LIMIT 100").fetchall()
+    options = "".join(f'<option value="{r["id"]}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])}</option>' for r in rows)
+    form = f'''<section class="panel"><h2>更新处理进度</h2><form method="post" action="/status"><div class="form-grid"><label>评价<select name="id" required>{options}</select></label><label>状态<select name="status"><option>待分派</option><option>处理中</option><option>待客户补充</option><option>已解决</option></select></label></div><label>人工核实结果<textarea name="resolution"></textarea></label><button {"disabled" if not rows else ""}>保存处理进度</button></form></section>'''
+    return f'<div class="stack"><section class="panel"><h2>待办清单 · {len(rows)}</h2><p class="note">紧急事项排在前面；原评价和图片保留在详情页。</p>{"".join(review_row(row) for row in rows) or "<div class=empty>目前没有待处理事项。</div>"}</section>{form}</div>'
+
+
+def detail(db, row):
+    row_id = row["id"]
+    images = db.execute("SELECT id,filename FROM review_images WHERE review_pk=?", (row_id,)).fetchall()
+    events = db.execute("SELECT action,detail,created_at FROM review_events WHERE review_pk=? ORDER BY id DESC", (row_id,)).fetchall()
+    photos = "".join(f'<figure><img src="/image?id={x["id"]}" alt="{h(x["filename"])}"><figcaption>{h(x["filename"])}</figcaption></figure>' for x in images)
+    left = f'''<section class="panel"><h2>客户原评价</h2><div class="field"><b>评价文字</b><div class="value">{h(row['text']) or '（仅图片评价）'}</div></div><div class="field"><b>原图</b><div class="images">{photos or '无图片'}</div></div><div class="field"><b>来源信息</b>{h(row['platform'])} · {h(row['shop'])}<br>评价编号：{h(row['review_id'])}<br>商品编号：{h(row['product_id']) or '未提供'}</div></section>'''
+    right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>判断依据</b><div class="value">{h(row['evidence'] or row['reason'])}</div></div><div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>通知：{h(row['notification_status'])}</div></section>'''
+    form = f'''<section class="panel"><h2>人工审核回复</h2><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}"><label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
+    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}"><button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" else ""
+    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">仅在配置飞书测试群 Webhook 且点击按钮后发送。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}"><button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
+    history = f'<section class="panel"><h2>处理记录</h2>{table(events, [("created_at","时间"),("action","动作"),("detail","说明")])}</section>'
+    return f'<a class="back" href="/inbox">← 返回评价收件箱</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p><div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px">{form}{simulation}{notice}{history}</div>'
+
+
+def report(db):
+    total = db.execute("SELECT count(*) FROM reviews").fetchone()[0]
+    urgent = db.execute("SELECT count(*) FROM reviews WHERE urgent=1").fetchone()[0]
+    pending = db.execute("SELECT count(*) FROM reviews WHERE needs_human=1 AND status!='已解决'").fetchone()[0]
+    by_platform = db.execute("SELECT platform,count(*) n FROM reviews GROUP BY platform ORDER BY n DESC").fetchall()
+    by_sentiment = db.execute("SELECT sentiment,count(*) n FROM reviews GROUP BY sentiment ORDER BY n DESC").fetchall()
+    by_issue = db.execute("SELECT issues,count(*) n FROM reviews WHERE issues!='' GROUP BY issues ORDER BY n DESC LIMIT 10").fetchall()
+    cards = f'<div class="cards"><div class="card"><small>评价总数</small><strong>{total}</strong></div><div class="card urgent"><small>紧急评价</small><strong>{urgent}</strong></div><div class="card"><small>未解决待办</small><strong>{pending}</strong></div></div>'
+    return cards + f'<div class="report-grid"><section class="panel"><h2>平台分布</h2>{table(by_platform,[("platform","平台"),("n","数量")])}</section><section class="panel"><h2>情绪分布</h2>{table(by_sentiment,[("sentiment","情绪"),("n","数量")])}</section><section class="panel"><h2>常见问题组合</h2>{table(by_issue,[("issues","问题"),("n","数量")])}</section><section class="panel"><h2>报告说明</h2><p class="note">统计只基于已导入的本地评价，不能推断全部客户体验或商品缺陷率。接入真实平台后可补充时间趋势与响应时长。</p></section></div>'
+
+
+def settings(db):
+    rows = db.execute("SELECT * FROM settings").fetchall()
+    cards = "".join(f'<div class="platform-card"><h3>{h(row["platform"])} {badge("未连接")}</h3><p>店铺：{h(row["shop"])}</p><p>负责人：{h(row["owner"])}</p><p class="note">评价读取接口：待接入<br>回复发布接口：待接入<br>账号授权：待配置</p></div>' for row in rows)
+    options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
+    form = f'''<section class="panel"><h2>平台资料与回复规则</h2><p class="note">按平台维护售后联系路径和经核实的 FAQ；当前所有平台均不启用自动发布。</p><form method="post" action="/settings"><div class="form-grid"><label>平台<select name="platform">{options}</select></label><label>默认店铺<input name="shop" required></label><label>原平台联系路径<input name="contact" required></label><label>负责人<input name="owner"></label></div><label>已核实政策 / FAQ<textarea name="policy"></textarea></label><label>资料说明<textarea name="notes"></textarea></label><button>保存平台资料</button></form><h3>现有资料</h3>{table(rows,[("platform","平台"),("contact","联系路径"),("policy","已核实政策 / FAQ"),("owner","负责人")])}</section>'''
+    return f'<div class="stack"><section class="panel"><h2>平台接口与账号授权</h2><p class="note">这里预留每个平台的读取、发送及授权状态。接入前仍使用人工导入和人工发布。</p><div class="platform-grid">{cards}</div></section>{form}</div>'

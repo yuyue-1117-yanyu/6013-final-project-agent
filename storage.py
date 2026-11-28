@@ -43,6 +43,8 @@ def save_review(db, platform, shop, review_id, product_id, text, image_names, re
         return False
 
 def update_status(db, row_id, status, resolution):
+    if status not in ("待分派", "处理中", "待客户补充", "已解决"):
+        raise ValueError("请选择有效的处理状态。")
     if status == "已解决" and not resolution.strip():
         raise ValueError("标记已解决前，请填写人工核实的处理结果。")
     db.execute("UPDATE reviews SET status=?, resolution=? WHERE id=?", (status, resolution.strip(), row_id))
@@ -88,4 +90,16 @@ def approve_reply(db, row_id, reply, reviewer):
         raise ValueError("请填写审核人和确认后的回复。")
     db.execute("UPDATE reviews SET approved_reply=?,send_status='待人工复制发布' WHERE id=?", (reply.strip(), row_id))
     db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)", (row_id, "人工审核", reviewer.strip()))
+    db.commit()
+
+
+def simulate_reply(db, row_id):
+    """Classroom-only demonstration; never transmits a platform reply."""
+    row = db.execute("SELECT needs_human,urgent,draft,send_status FROM reviews WHERE id=?", (row_id,)).fetchone()
+    if row is None or row["needs_human"] or row["urgent"] or not row["draft"]:
+        raise ValueError("这条评价不适合模拟自动回复，请先人工审核。")
+    if row["send_status"] == "模拟已发送":
+        raise ValueError("这条评价已模拟处理，请勿重复操作。")
+    db.execute("UPDATE reviews SET send_status='模拟已发送' WHERE id=?", (row_id,))
+    db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)", (row_id, "模拟自动回复", "仅课堂演示，未向平台发送"))
     db.commit()

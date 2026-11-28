@@ -1,6 +1,5 @@
 """Dependency-free local web UI for the ReviewCare classroom prototype."""
 import csv
-import html
 import io
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -8,65 +7,55 @@ from urllib.parse import parse_qs, urlparse
 from agent import analyze
 from model import run as analyze_review, settings as model_settings
 from notifications import send_test_alert
-from storage import PLATFORMS, DB_PATH, approve_reply, connect, save_review, save_enriched, update_status
+from storage import PLATFORMS, DB_PATH, approve_reply, connect, save_review, save_enriched, simulate_reply, update_status
+from ui import h, page as render_page
+import views
 
 
-def h(value):
-    return html.escape(str(value or ""), quote=True)
-
-
-def table(rows, columns):
-    head = "".join("<th>" + h(label) + "</th>" for _, label in columns)
-    body = "".join("<tr>" + "".join("<td>" + h(row[key]) + "</td>" for key, _ in columns) + "</tr>" for row in rows)
-    return "<table><tr>" + head + "</tr>" + body + "</table>" if body else "<p>暂无记录</p>"
-
-
-def page(title, body, message=""):
-    nav = "".join(f'<a href="{path}">{label}</a>' for path, label in (("/", "评价处理"), ("/todo", "待办事项"), ("/report", "反馈报告"), ("/settings", "平台设置")))
-    return f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ReviewCare AI</title>
-<style>body{{font:16px system-ui,sans-serif;background:#f5f7fa;color:#243042;max-width:1100px;margin:auto;padding:28px}}nav{{display:flex;gap:18px;margin:20px 0}}a{{color:#2864bb}}main{{background:white;padding:26px;border-radius:14px;box-shadow:0 2px 10px #ddd}}label{{display:block;margin:14px 0}}input,textarea,select{{display:block;width:100%;max-width:650px;padding:9px;margin-top:5px;box-sizing:border-box}}button{{background:#245eb7;color:white;border:0;padding:10px 18px;border-radius:7px;cursor:pointer}}table{{border-collapse:collapse;width:100%;font-size:14px}}td,th{{border-bottom:1px solid #ddd;padding:9px;text-align:left;vertical-align:top}}.note{{background:#fff5cf;padding:12px;border-radius:8px}}.message{{background:#e7f4e9;padding:12px;border-radius:8px}}section{{overflow:auto}}</style>
-<h1>MINISO ReviewCare AI</h1><p class="note">课堂原型：{('图文模型已配置' if (model_settings()['DEEPSEEK_API_KEY'] or model_settings()['OPENAI_API_KEY']) else '未配置模型，使用规则演示分析')}。评价通过人工导入；不会自动发布到平台。</p><nav>{nav}</nav><main><h2>{h(title)}</h2>{'<p class="message">'+h(message)+'</p>' if message else ''}{body}</main></html>'''
+def page(title, body, message="", path="/", subtitle=""):
+    config = model_settings()
+    return render_page(title, body, path=path, subtitle=subtitle, message=message,
+                       model_ready=bool(config["DEEPSEEK_API_KEY"] or config["OPENAI_API_KEY"]))
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        parsed_url = urlparse(self.path)
-        path = parsed_url.path
+        parsed = urlparse(self.path)
+        path = parsed.path
         db = connect()
         try:
             if path == "/":
-                options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
-                rows = db.execute("SELECT id,platform,shop,review_id,text,sentiment,urgent,status,analysis_source FROM reviews ORDER BY id DESC LIMIT 30").fetchall()
-                body = f'''<form method="post" action="/add" enctype="multipart/form-data"><label>平台<select name="platform">{options}</select></label><label>店铺或账号<input name="shop" value="课堂模拟店铺" required></label><label>评价编号<input name="review_id" required></label><label>商品编号<input name="product_id"></label><label>评价文字<textarea name="text" rows="4"></textarea></label><label>图片（可多选，单张不超过 5 MB）<input name="images" type="file" accept=".jpg,.jpeg,.png" multiple></label><button>分析并保存</button></form>
-                <h3>批量导入 CSV</h3><p>上传包含 platform、shop、review_id、text 列的 UTF-8 CSV 文件。批量导入使用演示规则。</p><form method="post" action="/import" enctype="multipart/form-data"><input type="file" name="csv" accept=".csv" required><button>导入</button></form><h3>最近记录</h3><section>{table(rows, [('id','编号'),('platform','平台'),('shop','店铺'),('review_id','评价编号'),('text','评价'),('sentiment','情绪'),('urgent','紧急'),('status','状态'),('analysis_source','分析来源')])}</section><p>点击待办页选择评价，可查看完整分析和原图。</p>'''
-                self.reply(page("评价处理", body))
+                body = views.dashboard(db)
+                self.reply(page("工作台", body, path=path, subtitle="从评价到回复与服务补救，一处查看"))
+            elif path == "/inbox":
+                body = views.inbox(db, parse_qs(parsed.query))
+                self.reply(page("评价收件箱", body, path=path, subtitle="按平台查看、导入和分析客户评价"))
+            elif path == "/replies":
+                self.reply(page("回复中心", views.replies(db), path=path, subtitle="区分常规候选、人工确认和待发布回复"))
             elif path == "/todo":
-                rows = db.execute("SELECT id,platform,review_id,text,reason,status FROM reviews WHERE needs_human=1 AND status!='已解决' ORDER BY urgent DESC,id DESC").fetchall()
-                options = "".join(f'<option value="{r["id"]}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])}</option>' for r in db.execute("SELECT id,platform,review_id FROM reviews ORDER BY id DESC"))
-                body = table(rows, [('id','编号'),('platform','平台'),('review_id','评价编号'),('text','原评价'),('reason','判断说明'),('status','状态')])
-                body += '<h3>查看评价详情</h3>' + ''.join(f'<p><a href="/review?id={r["id"]}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])}</a></p>' for r in rows)
-                body += f'''<h3>更新人工处理进度</h3><form method="post" action="/status"><label>评价<select name="id">{options}</select></label><label>状态<select name="status"><option>待分派</option><option>处理中</option><option>待客户补充</option><option>已解决</option></select></label><label>人工核实结果<textarea name="resolution"></textarea></label><button>保存</button></form>'''
-                self.reply(page("人工待办", body))
+                self.reply(page("人工待办", views.todo(db), path=path, subtitle="优先处理投诉和判断不清的评价"))
+            elif path == "/report":
+                self.reply(page("反馈报告", views.report(db), path=path, subtitle="汇总多平台反馈与处理进度"))
+            elif path == "/settings":
+                self.reply(page("平台与规则", views.settings(db), path=path, subtitle="维护各平台资料，预留接口和授权入口"))
             elif path == "/review":
-                row_id = int(parse_qs(parsed_url.query).get("id", ["0"])[0])
+                try:
+                    row_id = int(parse_qs(parsed.query).get("id", ["0"])[0])
+                except ValueError:
+                    self.send_error(400)
+                    return
                 row = db.execute("SELECT * FROM reviews WHERE id=?", (row_id,)).fetchone()
                 if row is None:
                     self.send_error(404)
                     return
-                images = db.execute("SELECT id,filename FROM review_images WHERE review_pk=?", (row_id,)).fetchall()
-                events = db.execute("SELECT action,detail,created_at FROM review_events WHERE review_pk=? ORDER BY id", (row_id,)).fetchall()
-                body = f'''<p><b>来源：</b>{h(row['platform'])} / {h(row['shop'])} / {h(row['review_id'])}　<b>商品：</b>{h(row['product_id'])}</p>
-                <p><b>原评价：</b>{h(row['text']) or '（仅图片）'}</p><p><b>分析来源：</b>{h(row['analysis_source'])}　<b>情绪：</b>{h(row['sentiment'])}　<b>紧急：</b>{'是' if row['urgent'] else '否'}</p>
-                <p><b>问题标签：</b>{h(row['issues']) or '未识别'}</p><p><b>判断依据：</b>{h(row['evidence']) or h(row['reason'])}</p><p><b>图片观察：</b>{h(row['observations']) or '无'}</p><p><b>缺少的信息：</b>{h(row['missing_info']) or '无'}</p>
-                <p><b>AI/演示草稿：</b>{h(row['draft']) or '待人工拟定'}</p><p><b>发送状态：</b>{h(row['send_status'])}　<b>通知状态：</b>{h(row['notification_status'])}</p>'''
-                body += '<h3>原图（保存在本机）</h3>' + (''.join(f'<div><img src="/image?id={x["id"]}" alt="{h(x["filename"])}" style="max-width:360px;max-height:360px"><p>{h(x["filename"])}</p></div>' for x in images) or '<p>无</p>')
-                body += f'''<h3>人工审核回复</h3><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}"><label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4">{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p>保存后仍需人工在原平台发布，不会自动发送。</p>'''
-                if row["urgent"]:
-                    body += f'<h3>测试群提醒</h3><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}"><button>发送到已配置的飞书测试群</button></form>'
-                body += '<h3>处理记录</h3>' + table(events, [('created_at','时间'),('action','动作'),('detail','说明')])
-                self.reply(page("评价详情 #" + str(row_id), body))
+                self.reply(page("评价详情", views.detail(db, row), path=path,
+                                subtitle="核对原文、图片、分析依据和回复"))
             elif path == "/image":
-                image_id = int(parse_qs(parsed_url.query).get("id", ["0"])[0])
+                try:
+                    image_id = int(parse_qs(parsed.query).get("id", ["0"])[0])
+                except ValueError:
+                    self.send_error(400)
+                    return
                 image = db.execute("SELECT mime,local_name FROM review_images WHERE id=?", (image_id,)).fetchone()
                 if image is None:
                     self.send_error(404)
@@ -82,23 +71,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(data)
-            elif path == "/report":
-                total = db.execute("SELECT count(*) FROM reviews").fetchone()[0]
-                urgent = db.execute("SELECT count(*) FROM reviews WHERE urgent=1").fetchone()[0]
-                pending = db.execute("SELECT count(*) FROM reviews WHERE needs_human=1 AND status!='已解决'").fetchone()[0]
-                by_platform = db.execute("SELECT platform,count(*) AS n FROM reviews GROUP BY platform").fetchall()
-                by_sentiment = db.execute("SELECT sentiment,count(*) AS n FROM reviews GROUP BY sentiment").fetchall()
-                body = f'<p>评价总数：<b>{total}</b>　优先处理：<b>{urgent}</b>　未解决待办：<b>{pending}</b></p><h3>平台分布</h3>'
-                by_issue = db.execute("SELECT issues,count(*) AS n FROM reviews WHERE issues!='' GROUP BY issues ORDER BY n DESC LIMIT 10").fetchall()
-                body += table(by_platform, [('platform','平台'),('n','数量')]) + '<h3>情绪分布</h3>' + table(by_sentiment, [('sentiment','情绪'),('n','数量')]) + '<h3>常见问题组合</h3>' + table(by_issue, [('issues','问题'),('n','数量')])
-                body += '<p>统计来自本地演示记录，不能推断真实商品缺陷率。</p>'
-                self.reply(page("反馈报告", body))
-            elif path == "/settings":
-                rows = db.execute("SELECT * FROM settings").fetchall()
-                options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
-                body = table(rows, [('platform','平台'),('shop','默认店铺'),('contact','联系路径'),('owner','负责人'),('policy','已核实政策/FAQ'),('notes','说明')])
-                body += f'''<h3>修改平台资料</h3><form method="post" action="/settings"><label>平台<select name="platform">{options}</select></label><label>默认店铺<input name="shop" required></label><label>原平台联系路径<input name="contact" required></label><label>负责人<input name="owner"></label><label>已核实政策/FAQ<textarea name="policy"></textarea></label><label>资料说明<textarea name="notes"></textarea></label><button>保存</button></form><p>资料仅供课堂模拟；不要填写未经核实的企业政策。</p>'''
-                self.reply(page("平台设置", body))
             else:
                 self.send_error(404)
         finally:
@@ -136,7 +108,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = analyze_review(text, platform, value("shop"), value("product_id"), setting["contact"], setting["policy"], image_data)
                 row_id = save_enriched(db, platform, value("shop"), value("review_id"), value("product_id"), text, image_data, result)
                 link = f'<p><a href="/review?id={row_id}">查看分析与审核</a></p>' if row_id else ''
-                self.reply(page("评价处理结果", link + '<p><a href="/">返回评价处理</a></p>', "已保存。" if row_id else "记录已存在，未重复导入。"))
+                self.reply(page("评价处理结果", link + '<p><a href="/inbox">返回评价收件箱</a></p>', "已保存。" if row_id else "记录已存在，未重复导入。"))
             elif path == "/import":
                 file = fields["csv"] if "csv" in fields else None
                 if file is None or not getattr(file, "filename", None):
@@ -157,7 +129,7 @@ class Handler(BaseHTTPRequestHandler):
                         duplicate += int(not ok)
                     except ValueError:
                         invalid += 1
-                self.reply(page("导入结果", '<p><a href="/">返回评价处理</a></p>', f"新增 {added} 条；重复 {duplicate} 条；无效 {invalid} 条。"))
+                self.reply(page("导入结果", '<p><a href="/inbox">返回评价收件箱</a></p>', f"新增 {added} 条；重复 {duplicate} 条；无效 {invalid} 条。"))
             elif path == "/status":
                 update_status(db, int(value("id")), value("status"), value("resolution"))
                 self.reply(page("处理进度", '<p><a href="/todo">返回待办事项</a></p>', "已保存人工处理进度。"))
@@ -165,6 +137,10 @@ class Handler(BaseHTTPRequestHandler):
                 row_id = int(value("id"))
                 approve_reply(db, row_id, value("reply"), value("reviewer"))
                 self.reply(page("人工审核", f'<p><a href="/review?id={row_id}">返回评价详情</a></p>', "已保存待人工发布的回复。"))
+            elif path == "/simulate":
+                row_id = int(value("id"))
+                simulate_reply(db, row_id)
+                self.reply(page("模拟自动回复", f'<p><a href="/review?id={row_id}">返回评价详情</a></p>', "已模拟处理；没有向平台发送。"))
             elif path == "/notify":
                 row_id = int(value("id"))
                 row = db.execute("SELECT * FROM reviews WHERE id=? AND urgent=1", (row_id,)).fetchone()
@@ -184,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_error(404)
         except (ValueError, UnicodeDecodeError, RuntimeError) as exc:
-            self.reply(page("操作未完成", '<p><a href="/">返回首页</a></p>', str(exc)), status=400)
+            self.reply(page("操作未完成", '<p><a href="/inbox">返回评价收件箱</a></p>', str(exc)), status=400)
         finally:
             db.close()
 
