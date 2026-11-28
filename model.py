@@ -105,5 +105,11 @@ def run(text, platform, shop, product_id, contact, policy, images=()):
             _redact(str(parsed.get("reason", ""))[:500]), _redact(str(parsed.get("draft", ""))[:1000]),
             "真实模型", _redact(str(parsed.get("evidence", ""))[:700]),
             _redact(str(parsed.get("observations", ""))[:700]), _redact(str(parsed.get("missing_info", ""))[:500]))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 402:
+            raise RuntimeError("DeepSeek 返回 402：请检查该账号的余额或计费状态；本次评价未保存。") from exc
+        if exc.code == 401:
+            raise RuntimeError("DeepSeek 返回 401：请检查本机密钥是否有效；本次评价未保存。") from exc
+        raise RuntimeError(f"模型接口返回 {exc.code}，请检查配置；本次评价未保存。") from exc
     except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError("模型分析未完成，请检查配置或网络后重试；本次评价未保存。") from exc

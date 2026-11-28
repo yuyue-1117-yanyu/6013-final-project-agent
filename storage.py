@@ -103,3 +103,17 @@ def simulate_reply(db, row_id):
     db.execute("UPDATE reviews SET send_status='模拟已发送' WHERE id=?", (row_id,))
     db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)", (row_id, "模拟自动回复", "仅课堂演示，未向平台发送"))
     db.commit()
+
+
+def replace_analysis(db, row_id, result):
+    row = db.execute("SELECT approved_reply,send_status FROM reviews WHERE id=?", (row_id,)).fetchone()
+    if row is None or row["approved_reply"] or row["send_status"] == "模拟已发送":
+        raise ValueError("已审核或已模拟发送的评价不能重新分析。")
+    db.execute("""UPDATE reviews SET sentiment=?,issues=?,urgent=?,needs_human=?,reason=?,draft=?,
+        analysis_source=?,evidence=?,observations=?,missing_info=? WHERE id=?""",
+        (result.sentiment, "、".join(result.issues), int(result.urgent), int(result.needs_human),
+         result.reason, result.draft, result.source, result.evidence, result.observations,
+         result.missing_info, row_id))
+    db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)",
+               (row_id, "重新分析", result.source))
+    db.commit()

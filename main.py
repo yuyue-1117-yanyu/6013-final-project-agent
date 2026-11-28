@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 from agent import analyze
 from model import run as analyze_review, settings as model_settings
 from notifications import send_test_alert
-from storage import PLATFORMS, DB_PATH, approve_reply, connect, save_review, save_enriched, simulate_reply, update_status
+from storage import PLATFORMS, DB_PATH, approve_reply, connect, replace_analysis, save_review, save_enriched, simulate_reply, update_status
 from ui import h, page as render_page
 import views
 
@@ -141,6 +141,23 @@ class Handler(BaseHTTPRequestHandler):
                 row_id = int(value("id"))
                 simulate_reply(db, row_id)
                 self.reply(page("模拟自动回复", f'<p><a href="/review?id={row_id}">返回评价详情</a></p>', "已模拟处理；没有向平台发送。"))
+            elif path == "/reanalyze":
+                row_id = int(value("id"))
+                row = db.execute("SELECT * FROM reviews WHERE id=?", (row_id,)).fetchone()
+                if row is None:
+                    raise ValueError("评价不存在。")
+                config = model_settings()
+                if not (config["DEEPSEEK_API_KEY"] or config["OPENAI_API_KEY"]):
+                    raise ValueError("图文模型尚未配置。")
+                setting = db.execute("SELECT contact,policy FROM settings WHERE platform=?", (row["platform"],)).fetchone()
+                images = []
+                for item in db.execute("SELECT filename,mime,local_name FROM review_images WHERE review_pk=?", (row_id,)):
+                    data = (DB_PATH.parent / "uploads" / item["local_name"]).read_bytes()
+                    images.append((item["filename"], item["mime"], data))
+                result = analyze_review(row["text"], row["platform"], row["shop"], row["product_id"],
+                                        setting["contact"], setting["policy"], images)
+                replace_analysis(db, row_id, result)
+                self.reply(page("重新分析", f'<p><a href="/review?id={row_id}">查看更新后的评价详情</a></p>', "已完成图文分析。"))
             elif path == "/notify":
                 row_id = int(value("id"))
                 row = db.execute("SELECT * FROM reviews WHERE id=? AND urgent=1", (row_id,)).fetchone()
