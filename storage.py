@@ -16,6 +16,19 @@ def connect(path=DB_PATH):
     """)
     for p in PLATFORMS:
         db.execute("INSERT OR IGNORE INTO settings(platform) VALUES (?)", (p,))
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS review_images(id INTEGER PRIMARY KEY, review_pk INTEGER NOT NULL, filename TEXT NOT NULL, mime TEXT NOT NULL, local_name TEXT NOT NULL, FOREIGN KEY(review_pk) REFERENCES reviews(id));
+    CREATE TABLE IF NOT EXISTS review_events(id INTEGER PRIMARY KEY, review_pk INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    """)
+    additions = {
+        "reviews": {"analysis_source": "TEXT NOT NULL DEFAULT '演示规则'", "evidence": "TEXT NOT NULL DEFAULT ''", "observations": "TEXT NOT NULL DEFAULT ''", "missing_info": "TEXT NOT NULL DEFAULT ''", "approved_reply": "TEXT NOT NULL DEFAULT ''", "notification_status": "TEXT NOT NULL DEFAULT '未通知'"},
+        "settings": {"policy": "TEXT NOT NULL DEFAULT ''"},
+    }
+    for table, columns in additions.items():
+        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name, definition in columns.items():
+            if name not in existing:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
     db.commit()
     return db
 
@@ -33,4 +46,46 @@ def update_status(db, row_id, status, resolution):
     if status == "已解决" and not resolution.strip():
         raise ValueError("标记已解决前，请填写人工核实的处理结果。")
     db.execute("UPDATE reviews SET status=?, resolution=? WHERE id=?", (status, resolution.strip(), row_id))
+    db.commit()
+
+
+def save_enriched(db, platform, shop, review_id, product_id, text, images, result):
+    """Save analysis and image bytes atomically; return new row ID or None."""
+    import uuid
+    from pathlib import Path
+    if not all((platform.strip(), shop.strip(), review_id.strip())):
+        raise ValueError("请补充平台、店铺和评价编号。")
+    if db.execute("SELECT 1 FROM reviews WHERE platform=? AND shop=? AND review_id=?", (platform, shop.strip(), review_id.strip())).fetchone():
+        return None
+    upload_dir = DB_PATH.parent / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    files = []
+    try:
+        for filename, mime, data in images:
+            local_name = uuid.uuid4().hex + (".png" if mime == "image/png" else ".jpg")
+            (upload_dir / local_name).write_bytes(data)
+            files.append((filename, mime, local_name))
+        cursor = db.execute("""INSERT INTO reviews(platform,shop,review_id,product_id,text,image_names,sentiment,issues,urgent,needs_human,reason,draft,analysis_source,evidence,observations,missing_info)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (platform, shop.strip(), review_id.strip(), product_id.strip(), text.strip(), "、".join(x[0] for x in files),
+             result.sentiment, "、".join(result.issues), int(result.urgent), int(result.needs_human), result.reason,
+             result.draft, result.source, result.evidence, result.observations, result.missing_info))
+        row_id = cursor.lastrowid
+        for filename, mime, local_name in files:
+            db.execute("INSERT INTO review_images(review_pk,filename,mime,local_name) VALUES (?,?,?,?)", (row_id, filename, mime, local_name))
+        db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)", (row_id, "导入并分析", result.source))
+        db.commit()
+        return row_id
+    except Exception:
+        db.rollback()
+        for _, _, local_name in files:
+            (upload_dir / local_name).unlink(missing_ok=True)
+        raise
+
+
+def approve_reply(db, row_id, reply, reviewer):
+    if not reply.strip() or not reviewer.strip():
+        raise ValueError("请填写审核人和确认后的回复。")
+    db.execute("UPDATE reviews SET approved_reply=?,send_status='待人工复制发布' WHERE id=?", (reply.strip(), row_id))
+    db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)", (row_id, "人工审核", reviewer.strip()))
     db.commit()
