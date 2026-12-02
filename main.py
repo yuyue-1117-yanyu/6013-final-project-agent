@@ -4,11 +4,10 @@ import io
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from agent import analyze
 from demo_import import image_path as demo_image_path, import_reviews
 from model import run as analyze_review, settings as model_settings
 from notifications import send_test_alert
-from storage import PLATFORMS, DB_PATH, approve_reply, connect, replace_analysis, save_review, save_enriched, simulate_reply, update_status
+from storage import PLATFORMS, DB_PATH, approve_reply, check_reanalysis, connect, replace_analysis, save_enriched, simulate_reply, update_status
 from ui import h, page as render_page
 import views
 
@@ -122,9 +121,9 @@ class Handler(BaseHTTPRequestHandler):
                 link = f'<p><a href="/review?id={row_id}">查看分析与审核</a></p>' if row_id else ''
                 self.reply(page("评价处理结果", link + '<p><a href="/inbox">返回评价收件箱</a></p>', "已保存。" if row_id else "记录已存在，未重复导入。"))
             elif path == "/import-demo":
-                added, duplicates = import_reviews(db)
+                added, duplicates, updated = import_reviews(db)
                 self.send_response(303)
-                self.send_header("Location", f"/inbox?demo_added={added}&demo_duplicates={duplicates}")
+                self.send_header("Location", f"/inbox?demo_added={added}&demo_duplicates={duplicates}&demo_updated={updated}")
                 self.end_headers()
             elif path == "/import":
                 file = fields["csv"] if "csv" in fields else None
@@ -141,7 +140,11 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     contact = db.execute("SELECT contact FROM settings WHERE platform=?", (platform,)).fetchone()[0]
                     try:
-                        ok = save_review(db, platform, item.get("shop") or "", item.get("review_id") or "", item.get("product_id") or "", text, "", analyze(text, contact))
+                        shop, review_id, product_id = (item.get(key) or "" for key in ("shop", "review_id", "product_id"))
+                        label, sku = (item.get(key) or "" for key in ("platform_label", "sku"))
+                        result = analyze_review(text, platform, shop, product_id, contact, "", platform_label=label, sku=sku)
+                        ok = save_enriched(db, platform, shop, review_id, product_id, text, (), result,
+                                           sku=sku, platform_label=label) is not None
                         added += int(ok)
                         duplicate += int(not ok)
                     except ValueError:
@@ -163,18 +166,24 @@ class Handler(BaseHTTPRequestHandler):
                 row = db.execute("SELECT * FROM reviews WHERE id=?", (row_id,)).fetchone()
                 if row is None:
                     raise ValueError("评价不存在。")
+                check_reanalysis(db, row_id)
+                if row["analysis_source"].startswith("真实模型"):
+                    raise ValueError("这条评价已有真实模型结果，请在详情页查看。")
                 config = model_settings()
                 if not (config["DEEPSEEK_API_KEY"] or config["OPENAI_API_KEY"]):
                     raise ValueError("图文模型尚未配置。")
                 setting = db.execute("SELECT contact,policy FROM settings WHERE platform=?", (row["platform"],)).fetchone()
                 images = []
-                for item in db.execute("SELECT filename,mime,local_name FROM review_images WHERE review_pk=?", (row_id,)):
+                for item in db.execute("SELECT filename,mime,local_name FROM review_images WHERE review_pk=? ORDER BY id", (row_id,)):
                     data = (DB_PATH.parent / "uploads" / item["local_name"]).read_bytes()
                     images.append((item["filename"], item["mime"], data))
                 result = analyze_review(row["text"], row["platform"], row["shop"], row["product_id"],
-                                        setting["contact"], setting["policy"], images)
+                                        setting["contact"], setting["policy"], images, platform_label=row["platform_label"],
+                                        sku=row["sku"], live=True)
                 replace_analysis(db, row_id, result)
-                self.reply(page("重新分析", f'<p><a href="/review?id={row_id}">查看更新后的评价详情</a></p>', "已完成图文分析。"))
+                self.send_response(303)
+                self.send_header("Location", f"/review?id={row_id}")
+                self.end_headers()
             elif path == "/notify":
                 row_id = int(value("id"))
                 row = db.execute("SELECT * FROM reviews WHERE id=? AND urgent=1", (row_id,)).fetchone()
