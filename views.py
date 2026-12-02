@@ -129,13 +129,33 @@ def assignment_panel(row, routing):
     )
     deadlines = "".join(f'<option {"selected" if n == hours else ""}>{n} 小时内</option>' for n in (2, 4, 8, 24))
     collaborators = "、".join(routing.get("collaborators", [])) or "按需协同"
-    return f'''<details class="field" data-assignment>
-<summary>{h(row["status"])} · {h(department)} · {hours} 小时内</summary>
+    return f'''<details data-assignment>
+<summary class="button" style="list-style:none">分派处理</summary>
+<div class="field" style="margin-top:12px">
+<p class="note">课堂模拟分派。时限指首次接手或给出进展。</p>
 <p class="note">{h(routing.get("reason") or row["reason"])}。协同建议：{h(collaborators)}。</p>
 <div class="form-grid"><label>建议部门<select name="department">{departments}</select></label>
 <label>演示负责人<input name="owner" value="{h(owner)}" required></label>
 <label>首次处理时限<select name="deadline">{deadlines}</select></label></div>
-<button type="button" data-confirm>模拟确认分派</button><p role="status" data-confirmation></p></details>'''
+<button type="button" data-confirm>模拟确认分派</button><p role="status" data-confirmation></p></div></details>'''
+
+
+def todo_url(department=""):
+    return "/todo" + ("?department=" + quote(department) if department in OWNERS else "")
+
+
+def todo_context(query):
+    query = query or {}
+    from_todo = query.get("from", [""])[0] == "todo"
+    department = query.get("department", [""])[0]
+    return from_todo, department if department in OWNERS else ""
+
+
+def detail_url(row_id, from_todo=False, department=""):
+    suffix = "&from=todo" if from_todo else ""
+    if from_todo and department in OWNERS:
+        suffix += "&department=" + quote(department)
+    return f"/review?id={int(row_id)}{suffix}"
 
 
 def todo(db, query=None):
@@ -145,7 +165,7 @@ def todo(db, query=None):
         selected = ""
     categories = [("", "全部"), *((name, name) for name in OWNERS)]
     tabs = "".join(
-        f'<a class="button secondary" href="/todo{("?department=" + quote(name)) if name else ""}"'
+        f'<a class="button secondary" href="{todo_url(name)}"'
         f'{" aria-current=page" if name == selected else ""}>{h(label)}</a>' for name, label in categories
     )
     items = []
@@ -153,40 +173,30 @@ def todo(db, query=None):
         routing = analysis_details(row)
         if selected and routing.get("department", "客服") != selected:
             continue
-        items.append(review_row(row) + assignment_panel(row, routing))
+        items.append(review_row(row, href=detail_url(row["id"], True, selected),
+                                department=routing.get("department", "客服")))
     options = "".join(f'<option value="{r["id"]}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])}</option>' for r in rows)
     form = f'''<section class="panel"><h2>更新处理进度</h2><form method="post" action="/status"><div class="form-grid"><label>评价<select name="id" required>{options}</select></label><label>状态<select name="status"><option>待分派</option><option>处理中</option><option>待客户补充</option><option>已解决</option></select></label></div><label>人工核实结果<textarea name="resolution"></textarea></label><button {"disabled" if not rows else ""}>保存处理进度</button></form></section>'''
     rules = '<details><summary>查看分派规则</summary><ul>' + "".join(
         f'<li>{h(topic)} → {h(dept)}，{hours} 小时内</li>' for topic, ((dept, hours), _) in TOPICS.items()
     ) + ('<li>安全线索 → 产品／质量负责人，2 小时内，客服协同</li>'
          '<li>反复未解决 → 客服主管，2 小时内</li><li>多标签选择首次处理时限最短的主责部门，其余作为协同建议。</li></ul></details>')
-    script = """
-<script>
-document.querySelectorAll('[data-assignment]').forEach(panel => {
-    const department = panel.querySelector('select[name="department"]');
-    const owner = panel.querySelector('[name="owner"]');
-    const deadline = panel.querySelector('[name="deadline"]');
-    const result = panel.querySelector('[data-confirmation]');
-    department.addEventListener('change', () => {
-        owner.value = department.selectedOptions[0].dataset.owner;
-        result.textContent = '';
-    });
-    [owner, deadline].forEach(input => input.addEventListener('change', () => result.textContent = ''));
-    panel.querySelector('[data-confirm]').addEventListener('click', () => {
-        if (!owner.reportValidity()) return;
-        result.textContent = '演示分派已确认 · ' + department.value + ' / ' + owner.value + ' / ' + deadline.value;
-    });
-});
-</script>"""
     return (f'<div class="stack"><section class="panel"><h2>待办清单 · {len(items)}</h2>'
-            f'<p class="note">点击待办下的分派行查看建议。时限指首次接手或给出进展，分派面板为课堂模拟。</p>'
+            f'<p class="note">点击评价可查看详情并分派。</p>'
             f'<div class="actions">{tabs}</div>{rules}'
             + ("".join(items) or '<div class="empty">当前分类暂无待办。</div>')
-            + f'</section>{form}</div>{script}')
+            + f'</section>{form}</div>')
 
 
-def detail(db, row):
+def detail(db, row, query=None):
     row_id = row["id"]
+    from_todo, department = todo_context(query)
+    back_url = todo_url(department) if from_todo else "/inbox"
+    back_text = "返回人工待办" if from_todo else "返回评价收件箱"
+    context_fields = (
+        f'<input type="hidden" name="from" value="todo"><input type="hidden" name="department" value="{h(department)}">'
+        if from_todo else ""
+    )
     details = analysis_details(row)
     images = db.execute("SELECT id,filename FROM review_images WHERE review_pk=? ORDER BY id", (row_id,)).fetchall()
     events = db.execute("SELECT action,detail,created_at FROM review_events WHERE review_pk=? ORDER BY id DESC", (row_id,)).fetchall()
@@ -206,13 +216,36 @@ def detail(db, row):
     action = f'<div class="field"><b>建议动作与原因</b>{h(details.get("route"))}<br>{h(row["reason"])}</div>' if details else ""
     request = f'<div class="field"><b>客户明确诉求</b>{h(details.get("request")) or "未明确提出售后要求"}</div>' if details else ""
     right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>原文依据与问题标签</b><div class="value">{h(row['evidence'] or row['reason'])}</div>{evidence}</div>{request}{action}<div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>通知：{h(row['notification_status'])}</div></section>'''
-    form = f'''<section class="panel"><h2>人工审核回复</h2><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}"><label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
+    form = f'''<section class="panel"><h2>人工审核回复</h2><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}">{context_fields}<label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
     can_reanalyze = row["analysis_source"] in {"课堂预设分析", "演示规则"} and not row["approved_reply"] and row["send_status"] != "模拟已发送"
-    reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">已配置模型时可单独分析这条评价。点击会发送一次模型请求。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}"><button>用模型重新分析</button></form></section>' if can_reanalyze else ""
-    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}"><button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" and (not details.get("route", "").startswith("疑似误选") or row["approved_reply"]) else ""
-    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">仅在配置飞书测试群 Webhook 且点击按钮后发送。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}"><button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
+    reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">已配置模型时可单独分析这条评价。点击会发送一次模型请求。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>用模型重新分析</button></form></section>' if can_reanalyze else ""
+    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" and (not details.get("route", "").startswith("疑似误选") or row["approved_reply"]) else ""
+    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">仅在配置飞书测试群 Webhook 且点击按钮后发送。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
     history = f'<section class="panel"><h2>处理记录</h2>{table(events, [("created_at","时间"),("action","动作"),("detail","说明")])}</section>'
-    return f'<a class="back" href="/inbox">← 返回评价收件箱</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p><div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px"><div id="reply-audit">{form}</div>{reanalysis}{simulation}{notice}{history}</div>'
+    script = """
+<script>
+document.querySelectorAll('[data-assignment]').forEach(panel => {
+    const department = panel.querySelector('select[name="department"]');
+    const owner = panel.querySelector('[name="owner"]');
+    const deadline = panel.querySelector('[name="deadline"]');
+    const result = panel.querySelector('[data-confirmation]');
+    department.addEventListener('change', () => {
+        owner.value = department.selectedOptions[0].dataset.owner;
+        result.textContent = '';
+    });
+    [owner, deadline].forEach(input => input.addEventListener('change', () => result.textContent = ''));
+    panel.querySelector('[data-confirm]').addEventListener('click', () => {
+        if (!owner.reportValidity()) return;
+        result.textContent = '演示分派已确认 · ' + department.value + ' / ' + owner.value + ' / ' + deadline.value;
+    });
+});
+</script>"""
+    assignment = (
+        '<section class="panel" aria-label="分派处理" style="margin-bottom:16px">'
+        + assignment_panel(row, details) + '</section>' + script
+        if from_todo and row["needs_human"] and row["status"] != "已解决" else ""
+    )
+    return f'<a class="back" href="{h(back_url)}">← {back_text}</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p>{assignment}<div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px"><div id="reply-audit">{form}</div>{reanalysis}{simulation}{notice}{history}</div>'
 
 
 def report(db):
