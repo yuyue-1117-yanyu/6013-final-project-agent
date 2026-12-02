@@ -1,9 +1,11 @@
 """Read-only page builders for the six-page ReviewCare prototype."""
+from datetime import date, timedelta
 from urllib.parse import quote
 
 import demo_import
 from analysis_rules import OWNERS, TOPICS
-from storage import PLATFORMS, analysis_details
+from reply_checks import check_reply
+from storage import PLATFORMS, analysis_details, find_cached_reply
 from ui import badge, h, review_link, review_row, table
 
 
@@ -73,7 +75,7 @@ def inbox(db, query):
     filters = f'<div class="toolbar"><form method="get" action="/inbox"><label>平台<select name="platform">{platform_options}</select></label><label>情绪<select name="sentiment">{sentiment_options}</select></label><button>筛选</button></form></div>'
     options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
     image_fields = ''.join(f'<label class="image-slot" {"hidden" if number > 1 else ""}>图片 {number}（可选）<input name="images" type="file" accept=".jpg,.jpeg,.png"></label>' for number in range(1, 5))
-    add = f'''<section class="panel"><h2>录入评价</h2><p class="note">平台接口尚未接入。逐条录入时先查本地回复数据库；没有匹配回复且已配置模型时调用 AI。</p><form method="post" action="/add" enctype="multipart/form-data"><div class="form-grid"><label>平台<select name="platform">{options}</select></label><label>店铺或账号<input name="shop" value="课堂模拟店铺" required></label><label>评价编号<input name="review_id" required></label><label>商品编号<input name="product_id"></label></div><label>评价文字<textarea name="text" rows="3"></textarea></label><div class="form-grid" id="review-images">{image_fields}</div><p class="note">选好图片后会显示下一张，最多 4 张；单张不超过 5 MB。</p><button>分析并保存</button></form><h3>批量导入 CSV</h3><p class="note">需包含 platform、shop、review_id、text 列；批量导入使用演示规则，不会批量调用 AI。</p><form method="post" action="/import" enctype="multipart/form-data"><div class="actions"><input type="file" name="csv" accept=".csv" required><button>导入</button></div></form></section><script>(function(){{const slots=[...document.querySelectorAll('#review-images .image-slot')];slots.forEach((slot,index)=>{{const input=slot.querySelector('input');input.addEventListener('change',()=>{{if(input.files.length&&index+1<slots.length)slots[index+1].hidden=false;if(!input.files.length)for(let next=index+1;next<slots.length;next++){{slots[next].querySelector('input').value='';slots[next].hidden=true}}}})}})}})();</script>'''
+    add = f'''<section class="panel"><h2>录入评价</h2><p class="note">平台接口尚未接入。逐条录入先查同一评价及有效的已确认模板；没有匹配时才调用已配置的 AI。</p><form method="post" action="/add" enctype="multipart/form-data"><div class="form-grid"><label>平台<select name="platform">{options}</select></label><label>店铺或账号<input name="shop" value="课堂模拟店铺" required></label><label>评价编号<input name="review_id" required></label><label>商品编号<input name="product_id"></label></div><label>评价文字<textarea name="text" rows="3"></textarea></label><div class="form-grid" id="review-images">{image_fields}</div><p class="note">选好图片后会显示下一张，最多 4 张；单张不超过 5 MB。</p><button>分析并保存</button></form><h3>批量导入 CSV</h3><p class="note">需包含 platform、shop、review_id、text 列；批量导入使用演示规则，不会批量调用 AI。</p><form method="post" action="/import" enctype="multipart/form-data"><div class="actions"><input type="file" name="csv" accept=".csv" required><button>导入</button></div></form></section><script>(function(){{const slots=[...document.querySelectorAll('#review-images .image-slot')];slots.forEach((slot,index)=>{{const input=slot.querySelector('input');input.addEventListener('change',()=>{{if(input.files.length&&index+1<slots.length)slots[index+1].hidden=false;if(!input.files.length)for(let next=index+1;next<slots.length;next++){{slots[next].querySelector('input').value='';slots[next].hidden=true}}}})}})}})();</script>'''
     return f'<div class="stack">{demo_export_panel(query)}<section class="panel"><h2>评价列表</h2>{filters}{"".join(review_row(row) for row in rows) or "<div class=empty>当前筛选条件下暂无评价。</div>"}</section>{add}</div>'
 
 
@@ -86,6 +88,9 @@ def replies(db):
     for row in rows:
         details = analysis_details(row)
         route = details.get("route", "")
+        template = (find_cached_reply(db, row["platform"], row["shop"], row["product_id"], row["text"])
+                    if not row["image_names"] else "")
+        template_badge = badge("已确认模板") if template and template == (row["approved_reply"] or row["draft"]) else ""
         if row["send_status"] == "模拟已发送":
             group = "已模拟发送"
         elif row["approved_reply"]:
@@ -101,7 +106,7 @@ def replies(db):
             f'<p>{h(row["text"]) or "（仅图片评价）"}</p><span class="small">{h(row["review_id"])} · '
             f'{h(row["platform_label"] or row["sentiment"])}</span></div><div><b>回复草稿</b>'
             f'<div class="draft">{h(row["approved_reply"] or row["draft"])}</div></div></div>'
-            f'<div class="actions">{badge(route or group, bool(row["urgent"]))} '
+            f'<div class="actions">{badge(route or group, bool(row["urgent"]))} {template_badge} '
             f'<span class="note">{h(row["reason"])}</span> '
             f'<a href="/review?id={row["id"]}#reply-audit">查看并审核</a></div></article>'
         )
@@ -163,7 +168,7 @@ def detail_url(row_id, from_todo=False, department=""):
 
 def todo(db, query=None):
     rows = db.execute("SELECT * FROM reviews WHERE needs_human=1 AND status!='已解决' ORDER BY urgent DESC,id DESC LIMIT 100").fetchall()
-    auto_alerts = sum(row["urgent"] and row["notification_status"] == "已自动提醒（演示）" for row in rows)
+    auto_alerts = sum(row["urgent"] and row["alert_status"] == "已生成" for row in rows)
     selected = (query or {}).get("department", [""])[0]
     if selected not in OWNERS:
         selected = ""
@@ -180,8 +185,9 @@ def todo(db, query=None):
             continue
         items.append(review_row(row, href=detail_url(row["id"], True, selected),
                                 department=assigned_department))
-    options = "".join(f'<option value="{r["id"]}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])}</option>' for r in rows)
-    form = f'''<section class="panel"><h2>更新处理进度</h2><form method="post" action="/status"><div class="form-grid"><label>评价<select name="id" required>{options}</select></label><label>状态<select name="status"><option>待分派</option><option>处理中</option><option>待客户补充</option><option>已解决</option></select></label></div><label>人工核实结果<textarea name="resolution"></textarea></label><button {"disabled" if not rows else ""}>保存处理进度</button></form></section>'''
+    actionable = [row for row in rows if row["status"] in ("已分派", "已接手", "待客户补充")]
+    options = "".join(f'<option value="{r["id"]}" data-status="{h(r["status"])}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])} · {h(r["status"])}</option>' for r in actionable)
+    form = f'''<section class="panel"><h2>更新处理进度</h2><p class="note">先分派，再确认接手；接手后可等待客户补充或结案。</p><form method="post" action="/status"><div class="form-grid"><label>评价<select name="id" id="status-review" required>{options}</select></label><label>下一状态<select name="status" id="status-next" required></select></label></div><label>人工核实结果<textarea name="resolution"></textarea></label><button {"disabled" if not actionable else ""}>保存处理进度</button></form></section><script>(function(){{const review=document.querySelector('#status-review'),next=document.querySelector('#status-next');const allowed={{'已分派':['已接手'],'已接手':['待客户补充','已解决'],'待客户补充':['已接手','已解决']}};function refresh(){{next.replaceChildren(...(allowed[review.selectedOptions[0]?.dataset.status]||[]).map(name=>new Option(name,name)))}}review.addEventListener('change',refresh);refresh()}})();</script>'''
     rules = '<details><summary>查看分派规则</summary><ul>' + "".join(
         f'<li>{h(topic)} → {h(dept)}，{hours} 小时内</li>' for topic, ((dept, hours), _) in TOPICS.items()
     ) + ('<li>安全线索 → 产品／质量负责人，2 小时内，客服协同</li>'
@@ -222,12 +228,24 @@ def detail(db, row, query=None):
     evidence = f'<ul>{evidence}</ul>' if evidence else ""
     action = f'<div class="field"><b>建议动作与原因</b>{h(details.get("route"))}<br>{h(row["reason"])}</div>' if details else ""
     request = f'<div class="field"><b>客户明确诉求</b>{h(details.get("request")) or "未明确提出售后要求"}</div>' if details else ""
-    right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>原文依据与问题标签</b><div class="value">{h(row['evidence'] or row['reason'])}</div>{evidence}</div>{request}{action}<div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>通知：{h(row['notification_status'])}</div></section>'''
-    form = f'''<section class="panel"><h2>人工审核回复</h2><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}">{context_fields}<label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
+    right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>原文依据与问题标签</b><div class="value">{h(row['evidence'] or row['reason'])}</div>{evidence}</div>{request}{action}<div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>本地提醒：{h(row['alert_status'])}<br>测试群：{h(row['test_group_status'])}<br>负责人接手：{h(row['ack_status'])}</div></section>'''
+    preview_errors = check_reply(row, row["approved_reply"] or row["draft"])
+    preview = ('<p class="message">发布前检查：' + h("；".join(preview_errors)) + '。请先修改回复。</p>'
+               if preview_errors else '<p class="note">发布前检查通过：问题、承诺、平台和隐私规则。</p>')
+    template_option = (f'<label><input type="checkbox" name="save_template" value="yes">将审核后的回复保存为已确认模板</label>'
+                       f'<label>模板有效期<input type="date" name="valid_until" value="{(date.today()+timedelta(days=90)).isoformat()}"></label>'
+                       '<p class="note">只匹配同平台、同店铺、同商品编号及完全相同的文字；过期后不复用。</p>'
+                       if row["product_id"] and not row["image_names"] else
+                       '<p class="note">图片评价或缺少商品编号时，不能保存为可复用模板。</p>')
+    form = f'''<section class="panel"><h2>人工审核回复</h2>{preview}<form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}">{context_fields}<label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label>{template_option}<button>检查并保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
     can_reanalyze = row["analysis_source"] in {"课堂预设分析", "演示规则"} and not row["approved_reply"] and row["send_status"] != "模拟已发送"
     reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">已配置模型时可单独分析这条评价。点击会发送一次模型请求。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>用模型重新分析</button></form></section>' if can_reanalyze else ""
-    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" and (not details.get("route", "").startswith("疑似误选") or row["approved_reply"]) else ""
-    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">进入系统时已自动记录本地演示提醒；发送到飞书测试群仍需配置 Webhook 并手动点击。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
+    template_reply = find_cached_reply(db, row["platform"], row["shop"], row["product_id"], row["text"]) if not row["image_names"] else ""
+    can_simulate = (not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送"
+                    and (row["approved_reply"] or template_reply == row["draft"] and template_reply)
+                    and not preview_errors)
+    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅使用已审核回复或有效模板；不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>模拟发送常规回复</button></form></section>' if can_simulate else ""
+    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">本地提醒、测试群发送和负责人接手分别记录。测试群通知需手动点击，且同一评价只发送一次。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}">{context_fields}<button {"disabled" if row["test_group_status"] == "已发送" else ""}>发送测试群提醒</button></form></section>' if row["urgent"] else ""
     history = f'<section class="panel"><h2>处理记录</h2>{table(events, [("created_at","时间"),("action","动作"),("detail","说明")])}</section>'
     script = """
 <script>

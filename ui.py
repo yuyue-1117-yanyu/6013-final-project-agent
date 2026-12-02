@@ -37,10 +37,10 @@ def review_link(row):
 
 def review_row(row, *, href=None, department=""):
     body = h((row["text"] or "（仅图片评价）")[:120])
-    status = "紧急" if row["urgent"] else row["status"]
+    status = (badge("紧急", True) if row["urgent"] else "") + badge(row["status"])
     department_label = f'<div class="small">{h(department)}</div>' if department else ""
     href = h(href or review_link(row))
-    return f'<div class="list-row"><div>{badge(row["platform"])}{department_label}</div><div><a class="title" href="{href}">{body}</a><div class="small">{h(row["shop"])} · {h(row["review_id"])} · {h(row["sentiment"])} · {h(row["issues"] or "未识别问题")}</div></div><div>{badge(status, bool(row["urgent"]))}</div></div>'
+    return f'<div class="list-row"><div>{badge(row["platform"])}{department_label}</div><div><a class="title" href="{href}">{body}</a><div class="small">{h(row["shop"])} · {h(row["review_id"])} · {h(row["sentiment"])} · {h(row["issues"] or "未识别问题")}</div></div><div>{status}</div></div>'
 
 
 def table(rows, columns):

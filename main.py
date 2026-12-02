@@ -150,7 +150,7 @@ class Handler(BaseHTTPRequestHandler):
                                             setting["policy"], image_data, live=use_ai and not cached_reply)
                     if cached_reply:
                         result.draft = cached_reply
-                        result.source = "演示规则 · 数据库回复"
+                        result.source = "演示规则 · 已确认模板"
                     row_id = save_enriched(db, platform, shop, review_id, value("product_id"), text, image_data, result)
                 link = f'<p><a href="/review?id={row_id}">查看分析与审核</a></p>' if row_id else ''
                 self.reply(page("评价处理结果", link + '<p><a href="/inbox">返回评价收件箱</a></p>', "已保存。" if row_id else "记录已存在，未重复导入。"))
@@ -195,7 +195,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
             elif path == "/approve":
                 row_id = int(value("id"))
-                approve_reply(db, row_id, value("reply"), value("reviewer"))
+                approve_reply(db, row_id, value("reply"), value("reviewer"),
+                              save_template=value("save_template") == "yes", valid_until=value("valid_until"))
                 self.reply(page("人工审核", f'<p><a href="{h(detail_return_url(row_id))}">返回评价详情</a></p>', "已保存待人工发布的回复。"))
             elif path == "/simulate":
                 row_id = int(value("id"))
@@ -229,8 +230,10 @@ class Handler(BaseHTTPRequestHandler):
                 row = db.execute("SELECT * FROM reviews WHERE id=? AND urgent=1", (row_id,)).fetchone()
                 if row is None:
                     raise ValueError("仅紧急评价可发送测试群提醒。")
+                if row["test_group_status"] == "已发送":
+                    raise ValueError("这条评价已通知测试群，请勿重复发送。")
                 send_test_alert(row)
-                db.execute("UPDATE reviews SET notification_status='已通知测试群' WHERE id=?", (row_id,))
+                db.execute("UPDATE reviews SET test_group_status='已发送',notification_status='已通知测试群' WHERE id=?", (row_id,))
                 db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)", (row_id, "测试群通知", "飞书 Webhook 已确认"))
                 db.commit()
                 self.reply(page("测试群通知", f'<p><a href="{h(detail_return_url(row_id))}">返回评价详情</a></p>', "测试群通知已发送。"))
