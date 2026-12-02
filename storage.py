@@ -22,7 +22,7 @@ def connect(path=DB_PATH):
     CREATE TABLE IF NOT EXISTS review_events(id INTEGER PRIMARY KEY, review_pk INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     """)
     additions = {
-        "reviews": {"analysis_source": "TEXT NOT NULL DEFAULT '演示规则'", "evidence": "TEXT NOT NULL DEFAULT ''", "observations": "TEXT NOT NULL DEFAULT ''", "missing_info": "TEXT NOT NULL DEFAULT ''", "approved_reply": "TEXT NOT NULL DEFAULT ''", "notification_status": "TEXT NOT NULL DEFAULT '未通知'"},
+        "reviews": {"analysis_source": "TEXT NOT NULL DEFAULT '演示规则'", "evidence": "TEXT NOT NULL DEFAULT ''", "observations": "TEXT NOT NULL DEFAULT ''", "missing_info": "TEXT NOT NULL DEFAULT ''", "approved_reply": "TEXT NOT NULL DEFAULT ''", "notification_status": "TEXT NOT NULL DEFAULT '未通知'", "assigned_department": "TEXT NOT NULL DEFAULT ''", "assigned_owner": "TEXT NOT NULL DEFAULT ''", "first_response_hours": "INTEGER", "assigned_at": "TEXT NOT NULL DEFAULT ''"},
         "settings": {"policy": "TEXT NOT NULL DEFAULT ''"},
     }
     additions["reviews"].update({
@@ -34,8 +34,35 @@ def connect(path=DB_PATH):
         for name, definition in columns.items():
             if name not in existing:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    auto_alert_urgent(db)
     db.commit()
     return db
+
+
+def auto_alert_urgent(db):
+    """Record each urgent classroom alert once, without contacting an external service."""
+    rows = db.execute("SELECT id FROM reviews WHERE urgent=1 AND notification_status='未通知'").fetchall()
+    for row in rows:
+        db.execute("UPDATE reviews SET notification_status='已自动提醒（演示）' WHERE id=?", (row["id"],))
+        db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)",
+                   (row["id"], "自动紧急提醒", "已加入本地优先待办；未向外部群发送"))
+    return len(rows)
+
+
+def save_assignment(db, row_id, department, owner, hours):
+    """Persist a classroom assignment and its audit event."""
+    from analysis_rules import OWNERS
+    row = db.execute("SELECT needs_human,status FROM reviews WHERE id=?", (row_id,)).fetchone()
+    if row is None or not row["needs_human"] or row["status"] == "已解决":
+        raise ValueError("只有未解决的人工待办可以分派。")
+    if department not in OWNERS or not owner.strip() or hours not in (2, 4, 8, 24):
+        raise ValueError("请填写有效的部门、负责人和首次处理时限。")
+    db.execute("""UPDATE reviews SET assigned_department=?,assigned_owner=?,first_response_hours=?,
+        assigned_at=CURRENT_TIMESTAMP,status='处理中' WHERE id=?""",
+        (department, owner.strip(), hours, row_id))
+    db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)",
+               (row_id, "模拟确认分派", f"{department} / {owner.strip()} / {hours} 小时内首次处理"))
+    db.commit()
 
 
 def find_cached_reply(db, platform, shop, product_id, text):
@@ -53,6 +80,7 @@ def save_review(db, platform, shop, review_id, product_id, text, image_names, re
         raise ValueError("请补充平台、店铺和评价编号。")
     try:
         db.execute("INSERT INTO reviews(platform,shop,review_id,product_id,text,image_names,sentiment,issues,urgent,needs_human,reason,draft) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (platform, shop.strip(), review_id.strip(), product_id.strip(), text.strip(), image_names, result.sentiment, "、".join(result.issues), int(result.urgent), int(result.needs_human), result.reason, result.draft))
+        auto_alert_urgent(db)
         db.commit()
         return True
     except sqlite3.IntegrityError:
@@ -94,6 +122,7 @@ def save_enriched(db, platform, shop, review_id, product_id, text, images, resul
         for filename, mime, local_name in files:
             db.execute("INSERT INTO review_images(review_pk,filename,mime,local_name) VALUES (?,?,?,?)", (row_id, filename, mime, local_name))
         db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)", (row_id, "导入并分析", result.source))
+        auto_alert_urgent(db)
         db.commit()
         return row_id
     except Exception:
@@ -144,5 +173,6 @@ def replace_analysis(db, row_id, result):
          result.missing_info, json.dumps(result.details, ensure_ascii=False), row_id))
     db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)",
                (row_id, "重新分析", result.source))
+    auto_alert_urgent(db)
     db.commit()
 

@@ -119,25 +119,28 @@ def replies(db):
     return '<p class="note">可审核保存草稿，实际回复由客服在原平台发布。</p><div class="stack">' + rules + sections + '</div>' 
 
 
-def assignment_panel(row, routing):
-    department = routing.get("department", "客服")
-    owner = routing.get("owner", OWNERS[department])
-    hours = routing.get("hours", 4)
+def assignment_panel(row, routing, context_fields=""):
+    department = row["assigned_department"] or routing.get("department", "客服")
+    owner = row["assigned_owner"] or routing.get("owner", OWNERS[department])
+    hours = row["first_response_hours"] or routing.get("hours", 4)
     departments = "".join(
         f'<option value="{h(name)}" data-owner="{h(OWNERS[name])}" '
         f'{"selected" if name == department else ""}>{h(name)}</option>' for name in OWNERS
     )
-    deadlines = "".join(f'<option {"selected" if n == hours else ""}>{n} 小时内</option>' for n in (2, 4, 8, 24))
+    deadlines = "".join(f'<option value="{n}" {"selected" if n == hours else ""}>{n} 小时内</option>' for n in (2, 4, 8, 24))
     collaborators = "、".join(routing.get("collaborators", [])) or "按需协同"
+    saved = (f'<p class="message">已保存模拟分派：{h(department)} / {h(owner)} / {hours} 小时内首次处理</p>'
+             if row["assigned_at"] else "")
     return f'''<details data-assignment>
 <summary class="button" style="list-style:none">分派处理</summary>
-<div class="field" style="margin-top:12px">
-<p class="note">课堂模拟分派。时限指首次接手或给出进展。</p>
+<form method="post" action="/assign" class="field" style="margin-top:12px">
+<input type="hidden" name="id" value="{row["id"]}">{context_fields}
+{saved}<p class="note">课堂模拟分派；保存后刷新页面仍可查看。时限指首次接手或给出进展。</p>
 <p class="note">{h(routing.get("reason") or row["reason"])}。协同建议：{h(collaborators)}。</p>
-<div class="form-grid"><label>建议部门<select name="department">{departments}</select></label>
-<label>演示负责人<input name="owner" value="{h(owner)}" required></label>
-<label>首次处理时限<select name="deadline">{deadlines}</select></label></div>
-<button type="button" data-confirm>模拟确认分派</button><p role="status" data-confirmation></p></div></details>'''
+<div class="form-grid"><label>建议部门<select name="assigned_department">{departments}</select></label>
+<label>演示负责人<input name="assigned_owner" value="{h(owner)}" required></label>
+<label>首次处理时限<select name="first_response_hours">{deadlines}</select></label></div>
+<button>确认模拟分派</button></form></details>'''
 
 
 def todo_url(department=""):
@@ -160,6 +163,7 @@ def detail_url(row_id, from_todo=False, department=""):
 
 def todo(db, query=None):
     rows = db.execute("SELECT * FROM reviews WHERE needs_human=1 AND status!='已解决' ORDER BY urgent DESC,id DESC LIMIT 100").fetchall()
+    auto_alerts = sum(row["urgent"] and row["notification_status"] == "已自动提醒（演示）" for row in rows)
     selected = (query or {}).get("department", [""])[0]
     if selected not in OWNERS:
         selected = ""
@@ -171,17 +175,20 @@ def todo(db, query=None):
     items = []
     for row in rows:
         routing = analysis_details(row)
-        if selected and routing.get("department", "客服") != selected:
+        assigned_department = row["assigned_department"] or routing.get("department", "客服")
+        if selected and assigned_department != selected:
             continue
         items.append(review_row(row, href=detail_url(row["id"], True, selected),
-                                department=routing.get("department", "客服")))
+                                department=assigned_department))
     options = "".join(f'<option value="{r["id"]}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])}</option>' for r in rows)
     form = f'''<section class="panel"><h2>更新处理进度</h2><form method="post" action="/status"><div class="form-grid"><label>评价<select name="id" required>{options}</select></label><label>状态<select name="status"><option>待分派</option><option>处理中</option><option>待客户补充</option><option>已解决</option></select></label></div><label>人工核实结果<textarea name="resolution"></textarea></label><button {"disabled" if not rows else ""}>保存处理进度</button></form></section>'''
     rules = '<details><summary>查看分派规则</summary><ul>' + "".join(
         f'<li>{h(topic)} → {h(dept)}，{hours} 小时内</li>' for topic, ((dept, hours), _) in TOPICS.items()
     ) + ('<li>安全线索 → 产品／质量负责人，2 小时内，客服协同</li>'
          '<li>反复未解决 → 客服主管，2 小时内</li><li>多标签选择首次处理时限最短的主责部门，其余作为协同建议。</li></ul></details>')
-    return (f'<div class="stack"><section class="panel"><h2>待办清单 · {len(items)}</h2>'
+    alert_note = (f'<p class="message">已自动记录 {auto_alerts} 条紧急提醒（本地演示，未向外部发送）。</p>'
+                  if auto_alerts else "")
+    return (f'<div class="stack"><section class="panel"><h2>待办清单 · {len(items)}</h2>{alert_note}'
             f'<p class="note">点击评价可查看详情并分派。</p>'
             f'<div class="actions">{tabs}</div>{rules}'
             + ("".join(items) or '<div class="empty">当前分类暂无待办。</div>')
@@ -220,29 +227,21 @@ def detail(db, row, query=None):
     can_reanalyze = row["analysis_source"] in {"课堂预设分析", "演示规则"} and not row["approved_reply"] and row["send_status"] != "模拟已发送"
     reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">已配置模型时可单独分析这条评价。点击会发送一次模型请求。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>用模型重新分析</button></form></section>' if can_reanalyze else ""
     simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" and (not details.get("route", "").startswith("疑似误选") or row["approved_reply"]) else ""
-    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">仅在配置飞书测试群 Webhook 且点击按钮后发送。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
+    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">进入系统时已自动记录本地演示提醒；发送到飞书测试群仍需配置 Webhook 并手动点击。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
     history = f'<section class="panel"><h2>处理记录</h2>{table(events, [("created_at","时间"),("action","动作"),("detail","说明")])}</section>'
     script = """
 <script>
 document.querySelectorAll('[data-assignment]').forEach(panel => {
-    const department = panel.querySelector('select[name="department"]');
-    const owner = panel.querySelector('[name="owner"]');
-    const deadline = panel.querySelector('[name="deadline"]');
-    const result = panel.querySelector('[data-confirmation]');
+    const department = panel.querySelector('select[name="assigned_department"]');
+    const owner = panel.querySelector('[name="assigned_owner"]');
     department.addEventListener('change', () => {
         owner.value = department.selectedOptions[0].dataset.owner;
-        result.textContent = '';
-    });
-    [owner, deadline].forEach(input => input.addEventListener('change', () => result.textContent = ''));
-    panel.querySelector('[data-confirm]').addEventListener('click', () => {
-        if (!owner.reportValidity()) return;
-        result.textContent = '演示分派已确认 · ' + department.value + ' / ' + owner.value + ' / ' + deadline.value;
     });
 });
 </script>"""
     assignment = (
         '<section class="panel" aria-label="分派处理" style="margin-bottom:16px">'
-        + assignment_panel(row, details) + '</section>' + script
+        + assignment_panel(row, details, context_fields) + '</section>' + script
         if from_todo and row["needs_human"] and row["status"] != "已解决" else ""
     )
     return f'<a class="back" href="{h(back_url)}">← {back_text}</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p>{assignment}<div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px"><div id="reply-audit">{form}</div>{reanalysis}{simulation}{notice}{history}</div>'

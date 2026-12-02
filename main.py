@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 from demo_import import image_path as demo_image_path, import_reviews
 from model import run as analyze_review, settings as model_settings
 from notifications import send_test_alert
-from storage import PLATFORMS, DB_PATH, approve_reply, check_reanalysis, connect, find_cached_reply, replace_analysis, save_enriched, simulate_reply, update_status
+from storage import PLATFORMS, DB_PATH, approve_reply, check_reanalysis, connect, find_cached_reply, replace_analysis, save_assignment, save_enriched, simulate_reply, update_status
 from ui import h, page as render_page
 import views
 
@@ -187,6 +187,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/status":
                 update_status(db, int(value("id")), value("status"), value("resolution"))
                 self.reply(page("处理进度", '<p><a href="/todo">返回待办事项</a></p>', "已保存人工处理进度。"))
+            elif path == "/assign":
+                row_id = int(value("id"))
+                save_assignment(db, row_id, value("assigned_department"), value("assigned_owner"), int(value("first_response_hours")))
+                self.send_response(303)
+                self.send_header("Location", detail_return_url(row_id) + "&assigned=1")
+                self.end_headers()
             elif path == "/approve":
                 row_id = int(value("id"))
                 approve_reply(db, row_id, value("reply"), value("reviewer"))
