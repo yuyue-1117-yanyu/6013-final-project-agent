@@ -1,7 +1,9 @@
 """Read-only page builders for the six-page ReviewCare prototype."""
 from urllib.parse import quote
 
-from storage import PLATFORMS
+import demo_import
+from analysis_rules import OWNERS, TOPICS
+from storage import PLATFORMS, analysis_details
 from ui import badge, h, review_link, review_row, table
 
 
@@ -22,6 +24,40 @@ def dashboard(db):
     return f'<div class="cards">{cards}</div><div class="columns"><section class="panel"><h2>最新评价</h2>{"".join(review_row(row) for row in rows) or "<div class=empty>还没有评价。前往评价收件箱导入。</div>"}<div class="actions"><a class="button secondary" href="/inbox">查看全部评价</a></div></section><section class="panel"><h2>问题概览</h2>{bars or "<div class=empty>导入评价后显示问题分布。</div>"}<p class="note">统计来自本地记录；回复发送与问题解决分开跟踪。</p></section></div>'
 
 
+def demo_export_panel(query):
+    records = demo_import.rows()
+    sample_rows = []
+    for row in records:
+        photos = "".join(
+            f'<a href="/demo-image?name={quote(name)}" target="_blank" rel="noopener">'
+            f'<img src="/demo-image?name={quote(name)}" alt="评价附件 {i}" '
+            'width="56" height="56" loading="lazy" style="object-fit:contain"></a> '
+            for i, name in enumerate(row["images"], 1)
+        ) or "—"
+        note = f'<div class="small">{h(row["source_note"])}</div>' if row["source_note"] else ""
+        sample_rows.append(
+            f'<tr><td>{h(row["review_id"])}</td><td>{h(row["sku"])}</td>'
+            f'<td>{h(row["platform_label"]) or "—"}</td><td>{h(row["text"])}{note}</td>'
+            f'<td>{photos}</td></tr>'
+        )
+    added = query.get("demo_added", [""])[0]
+    duplicates = query.get("demo_duplicates", [""])[0]
+    notice = ""
+    if added.isdecimal() and duplicates.isdecimal():
+        updated = query.get("demo_updated", ["0"])[0]
+        refresh = f"，更新旧版分析 {h(updated)} 条" if updated.isdecimal() and int(updated) else ""
+        notice = f'<p class="message" role="status">导入完成：新增 {h(added)} 条，跳过重复 {h(duplicates)} 条{refresh}。</p>' 
+    return f'''<section class="panel"><h2>导入淘宝演示评价</h2>
+{notice}
+<p>{h(demo_import.SHOP)} · {h(demo_import.PRODUCT_NAME)} · {len(records)} 条</p>
+<p class="note">根据淘宝评价截图整理，模拟商家后台导出。含低星样本和一条带图好评对照。导入使用课堂预设分析，配置模型后可在详情页单独触发真实图文分析。</p>
+<form method="post" action="/import-demo"><button>一键导入演示评价</button></form>
+<details style="margin-top:16px"><summary>查看导出预览（{len(records)} 条）</summary>
+<div style="overflow-x:auto"><table><thead><tr><th>演示编号</th><th>商品规格</th>
+<th>平台标签</th><th>评价文字</th><th>对应图片</th></tr></thead>
+<tbody>{"".join(sample_rows)}</tbody></table></div></details></section>'''
+
+
 def inbox(db, query):
     platform = query.get("platform", [""])[0]
     sentiment = query.get("sentiment", [""])[0]
@@ -38,36 +74,204 @@ def inbox(db, query):
     options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
     image_fields = ''.join(f'<label class="image-slot" {"hidden" if number > 1 else ""}>图片 {number}（可选）<input name="images" type="file" accept=".jpg,.jpeg,.png"></label>' for number in range(1, 5))
     add = f'''<section class="panel"><h2>录入评价</h2><p class="note">平台接口尚未接入，当前通过文字、图片或 CSV 导入。</p><form method="post" action="/add" enctype="multipart/form-data"><div class="form-grid"><label>平台<select name="platform">{options}</select></label><label>店铺或账号<input name="shop" value="课堂模拟店铺" required></label><label>评价编号<input name="review_id" required></label><label>商品编号<input name="product_id"></label></div><label>评价文字<textarea name="text" rows="3"></textarea></label><div class="form-grid" id="review-images">{image_fields}</div><p class="note">选好图片后会显示下一张，最多 4 张；单张不超过 5 MB。</p><button>分析并保存</button></form><h3>批量导入 CSV</h3><p class="note">需包含 platform、shop、review_id、text 列；批量导入使用演示规则。</p><form method="post" action="/import" enctype="multipart/form-data"><div class="actions"><input type="file" name="csv" accept=".csv" required><button>导入</button></div></form></section><script>(function(){{const slots=[...document.querySelectorAll('#review-images .image-slot')];slots.forEach((slot,index)=>{{const input=slot.querySelector('input');input.addEventListener('change',()=>{{if(input.files.length&&index+1<slots.length)slots[index+1].hidden=false;if(!input.files.length)for(let next=index+1;next<slots.length;next++){{slots[next].querySelector('input').value='';slots[next].hidden=true}}}})}})}})();</script>'''
-    return f'<div class="stack"><section class="panel"><h2>评价列表</h2>{filters}{"".join(review_row(row) for row in rows) or "<div class=empty>当前筛选条件下暂无评价。</div>"}</section>{add}</div>'
+    return f'<div class="stack">{demo_export_panel(query)}<section class="panel"><h2>评价列表</h2>{filters}{"".join(review_row(row) for row in rows) or "<div class=empty>当前筛选条件下暂无评价。</div>"}</section>{add}</div>'
 
 
 def replies(db):
-    candidates = db.execute("SELECT * FROM reviews WHERE needs_human=0 AND draft!='' AND send_status!='模拟已发送' ORDER BY id DESC LIMIT 50").fetchall()
-    review = db.execute("SELECT * FROM reviews WHERE needs_human=1 AND draft!='' AND approved_reply='' ORDER BY urgent DESC,id DESC LIMIT 50").fetchall()
-    approved = db.execute("SELECT * FROM reviews WHERE approved_reply!='' ORDER BY id DESC LIMIT 50").fetchall()
-    return f'''<div class="message">当前没有平台发送接口。这里的“可自动回复”只表示内容符合初步条件，仍需按平台规则核对；不会真正发布。</div><div class="stack"><section class="panel"><h2>常规回复候选 · {len(candidates)}</h2><p class="note">简单好评等候选。企业确认模板和平台权限后，才可启用自动发送。</p>{"".join(review_row(row) for row in candidates) or "<div class=empty>暂无候选回复。</div>"}</section><section class="panel"><h2>待人工确认 · {len(review)}</h2>{"".join(review_row(row) for row in review) or "<div class=empty>暂无待确认草稿。</div>"}</section><section class="panel"><h2>已审核，待人工发布 · {len(approved)}</h2>{"".join(review_row(row) for row in approved) or "<div class=empty>暂无已审核回复。</div>"}</section></div>'''
+    rows = db.execute("SELECT * FROM reviews WHERE draft!='' OR approved_reply!='' ORDER BY urgent DESC,id DESC").fetchall()
+    groups = {
+        "常规回复候选": [], "疑似误选 · 发布前确认": [],
+        "人工确认与跟进": [], "已审核，待人工发布": [], "已模拟发送": [],
+    }
+    for row in rows:
+        details = analysis_details(row)
+        route = details.get("route", "")
+        if row["send_status"] == "模拟已发送":
+            group = "已模拟发送"
+        elif row["approved_reply"]:
+            group = "已审核，待人工发布"
+        elif route.startswith("疑似误选"):
+            group = "疑似误选 · 发布前确认"
+        elif row["needs_human"]:
+            group = "人工确认与跟进"
+        else:
+            group = "常规回复候选"
+        groups[group].append(
+            f'<article class="field"><div class="detail-columns"><div><b>原评价</b>'
+            f'<p>{h(row["text"]) or "（仅图片评价）"}</p><span class="small">{h(row["review_id"])} · '
+            f'{h(row["platform_label"] or row["sentiment"])}</span></div><div><b>回复草稿</b>'
+            f'<div class="draft">{h(row["approved_reply"] or row["draft"])}</div></div></div>'
+            f'<div class="actions">{badge(route or group, bool(row["urgent"]))} '
+            f'<span class="note">{h(row["reason"])}</span> '
+            f'<a href="/review?id={row["id"]}#reply-audit">查看并审核</a></div></article>'
+        )
+    sections = "".join(
+        f'<section class="panel"><h2>{h(title)} · {len(cards)}</h2>'
+        f'{ "".join(cards) if cards else "<div class=empty>暂无记录。</div>"}</section>'
+        for title, cards in groups.items()
+    )
+    rules = ("<details class='panel'><summary>查看回复与分流规则</summary><ul>"
+             "<li>正文正向且无投诉 → 生成具体致谢草稿。</li>"
+             "<li>平台标签偏低但正文明确正向 → 生成疑似误选话术，发布前人工确认。</li>"
+             "<li>具体投诉、售后请求或图文冲突 → 生成核实草稿并进入人工待办。</li>"
+             "<li>安全线索或反复未解决 → 优先人工待办。</li>"
+             "<li>仅表达笼统不满 → 生成询问具体体验的草稿。</li></ul></details>")
+    return '<p class="note">可审核保存草稿，实际回复由客服在原平台发布。</p><div class="stack">' + rules + sections + '</div>' 
 
 
-def todo(db):
+def assignment_panel(row, routing):
+    department = routing.get("department", "客服")
+    owner = routing.get("owner", OWNERS[department])
+    hours = routing.get("hours", 4)
+    departments = "".join(
+        f'<option value="{h(name)}" data-owner="{h(OWNERS[name])}" '
+        f'{"selected" if name == department else ""}>{h(name)}</option>' for name in OWNERS
+    )
+    deadlines = "".join(f'<option {"selected" if n == hours else ""}>{n} 小时内</option>' for n in (2, 4, 8, 24))
+    collaborators = "、".join(routing.get("collaborators", [])) or "按需协同"
+    return f'''<details data-assignment>
+<summary class="button" style="list-style:none">分派处理</summary>
+<div class="field" style="margin-top:12px">
+<p class="note">课堂模拟分派。时限指首次接手或给出进展。</p>
+<p class="note">{h(routing.get("reason") or row["reason"])}。协同建议：{h(collaborators)}。</p>
+<div class="form-grid"><label>建议部门<select name="department">{departments}</select></label>
+<label>演示负责人<input name="owner" value="{h(owner)}" required></label>
+<label>首次处理时限<select name="deadline">{deadlines}</select></label></div>
+<button type="button" data-confirm>模拟确认分派</button><p role="status" data-confirmation></p></div></details>'''
+
+
+def todo_url(department=""):
+    return "/todo" + ("?department=" + quote(department) if department in OWNERS else "")
+
+
+def todo_context(query):
+    query = query or {}
+    from_todo = query.get("from", [""])[0] == "todo"
+    department = query.get("department", [""])[0]
+    return from_todo, department if department in OWNERS else ""
+
+
+def detail_url(row_id, from_todo=False, department=""):
+    suffix = "&from=todo" if from_todo else ""
+    if from_todo and department in OWNERS:
+        suffix += "&department=" + quote(department)
+    return f"/review?id={int(row_id)}{suffix}"
+
+
+def todo(db, query=None):
     rows = db.execute("SELECT * FROM reviews WHERE needs_human=1 AND status!='已解决' ORDER BY urgent DESC,id DESC LIMIT 100").fetchall()
+    selected = (query or {}).get("department", [""])[0]
+    if selected not in OWNERS:
+        selected = ""
+    categories = [("", "全部"), *((name, name) for name in OWNERS)]
+    tabs = "".join(
+        f'<a class="button secondary" href="{todo_url(name)}"'
+        f'{" aria-current=page" if name == selected else ""}>{h(label)}</a>' for name, label in categories
+    )
+    items = []
+    for row in rows:
+        routing = analysis_details(row)
+        if selected and routing.get("department", "客服") != selected:
+            continue
+        items.append(review_row(row, href=detail_url(row["id"], True, selected),
+                                department=routing.get("department", "客服")))
     options = "".join(f'<option value="{r["id"]}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])}</option>' for r in rows)
     form = f'''<section class="panel"><h2>更新处理进度</h2><form method="post" action="/status"><div class="form-grid"><label>评价<select name="id" required>{options}</select></label><label>状态<select name="status"><option>待分派</option><option>处理中</option><option>待客户补充</option><option>已解决</option></select></label></div><label>人工核实结果<textarea name="resolution"></textarea></label><button {"disabled" if not rows else ""}>保存处理进度</button></form></section>'''
-    return f'<div class="stack"><section class="panel"><h2>待办清单 · {len(rows)}</h2><p class="note">紧急事项排在前面；原评价和图片保留在详情页。</p>{"".join(review_row(row) for row in rows) or "<div class=empty>目前没有待处理事项。</div>"}</section>{form}</div>'
+    rules = '<details><summary>查看分派规则</summary><ul>' + "".join(
+        f'<li>{h(topic)} → {h(dept)}，{hours} 小时内</li>' for topic, ((dept, hours), _) in TOPICS.items()
+    ) + ('<li>安全线索 → 产品／质量负责人，2 小时内，客服协同</li>'
+         '<li>反复未解决 → 客服主管，2 小时内</li><li>多标签选择首次处理时限最短的主责部门，其余作为协同建议。</li></ul></details>')
+    return (f'<div class="stack"><section class="panel"><h2>待办清单 · {len(items)}</h2>'
+            f'<p class="note">点击评价可查看详情并分派。</p>'
+            f'<div class="actions">{tabs}</div>{rules}'
+            + ("".join(items) or '<div class="empty">当前分类暂无待办。</div>')
+            + f'</section>{form}</div>')
 
 
-def detail(db, row):
+def detail(db, row, query=None):
     row_id = row["id"]
-    images = db.execute("SELECT id,filename FROM review_images WHERE review_pk=?", (row_id,)).fetchall()
+    from_todo, department = todo_context(query)
+    back_url = todo_url(department) if from_todo else "/inbox"
+    back_text = "返回人工待办" if from_todo else "返回评价收件箱"
+    context_fields = (
+        f'<input type="hidden" name="from" value="todo"><input type="hidden" name="department" value="{h(department)}">'
+        if from_todo else ""
+    )
+    details = analysis_details(row)
+    images = db.execute("SELECT id,filename FROM review_images WHERE review_pk=? ORDER BY id", (row_id,)).fetchall()
     events = db.execute("SELECT action,detail,created_at FROM review_events WHERE review_pk=? ORDER BY id DESC", (row_id,)).fetchall()
     photos = "".join(f'<figure><img src="/image?id={x["id"]}" alt="{h(x["filename"])}"><figcaption>{h(x["filename"])}</figcaption></figure>' for x in images)
     left = f'''<section class="panel"><h2>客户原评价</h2><div class="field"><b>评价文字</b><div class="value">{h(row['text']) or '（仅图片评价）'}</div></div><div class="field"><b>原图</b><div class="images">{photos or '无图片'}</div></div><div class="field"><b>来源信息</b>{h(row['platform'])} · {h(row['shop'])}<br>评价编号：{h(row['review_id'])}<br>商品编号：{h(row['product_id']) or '未提供'}</div></section>'''
-    right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>判断依据</b><div class="value">{h(row['evidence'] or row['reason'])}</div></div><div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>通知：{h(row['notification_status'])}</div></section>'''
-    form = f'''<section class="panel"><h2>人工审核回复</h2><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}"><label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
-    reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">配置模型后，可用原评价和已上传图片重新分析一次。此操作会调用图文模型。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}"><button>用模型重新分析</button></form></section>' if row["analysis_source"] == "演示规则" and not row["approved_reply"] else ""
-    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}"><button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" else ""
-    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">仅在配置飞书测试群 Webhook 且点击按钮后发送。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}"><button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
+    if row["import_source"]:
+        source = f'''<div class="field"><b>导入信息</b>{h(row['import_source'])}<br>
+商品规格：{h(row['sku']) or '未显示'}<br>平台标签：{h(row['platform_label']) or '未显示'}
+<div class="small">{h(row['source_note'])}</div></div>'''
+        left = left.removesuffix("</section>") + source + "</section>"
+    evidence = "".join(
+        f'<li><strong>{h(item["label"])}</strong> {h(item["evidence"])}'
+        + (f'（图 {h("、".join(map(str, item["image_numbers"])))}）' if item["image_numbers"] else "") + '</li>'
+        for item in details.get("issues", [])
+    )
+    evidence = f'<ul>{evidence}</ul>' if evidence else ""
+    action = f'<div class="field"><b>建议动作与原因</b>{h(details.get("route"))}<br>{h(row["reason"])}</div>' if details else ""
+    request = f'<div class="field"><b>客户明确诉求</b>{h(details.get("request")) or "未明确提出售后要求"}</div>' if details else ""
+    right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>原文依据与问题标签</b><div class="value">{h(row['evidence'] or row['reason'])}</div>{evidence}</div>{request}{action}<div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>通知：{h(row['notification_status'])}</div></section>'''
+    form = f'''<section class="panel"><h2>人工审核回复</h2><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}">{context_fields}<label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
+    can_reanalyze = row["analysis_source"] in {"课堂预设分析", "演示规则"} and not row["approved_reply"] and row["send_status"] != "模拟已发送"
+    reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">已配置模型时可单独分析这条评价。点击会发送一次模型请求。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>用模型重新分析</button></form></section>' if can_reanalyze else ""
+    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" and (not details.get("route", "").startswith("疑似误选") or row["approved_reply"]) else ""
+    notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">仅在配置飞书测试群 Webhook 且点击按钮后发送。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}">{context_fields}<button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
     history = f'<section class="panel"><h2>处理记录</h2>{table(events, [("created_at","时间"),("action","动作"),("detail","说明")])}</section>'
-    return f'<a class="back" href="/inbox">← 返回评价收件箱</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p><div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px">{reanalysis}{form}{simulation}{notice}{history}</div>'
+    script = """
+<script>
+document.querySelectorAll('[data-assignment]').forEach(panel => {
+    const department = panel.querySelector('select[name="department"]');
+    const owner = panel.querySelector('[name="owner"]');
+    const deadline = panel.querySelector('[name="deadline"]');
+    const result = panel.querySelector('[data-confirmation]');
+    department.addEventListener('change', () => {
+        owner.value = department.selectedOptions[0].dataset.owner;
+        result.textContent = '';
+    });
+    [owner, deadline].forEach(input => input.addEventListener('change', () => result.textContent = ''));
+    panel.querySelector('[data-confirm]').addEventListener('click', () => {
+        if (!owner.reportValidity()) return;
+        result.textContent = '演示分派已确认 · ' + department.value + ' / ' + owner.value + ' / ' + deadline.value;
+    });
+});
+</script>"""
+    assignment = (
+        '<section class="panel" aria-label="分派处理" style="margin-bottom:16px">'
+        + assignment_panel(row, details) + '</section>' + script
+        if from_todo and row["needs_human"] and row["status"] != "已解决" else ""
+    )
+    return f'<a class="back" href="{h(back_url)}">← {back_text}</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p>{assignment}<div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px"><div id="reply-audit">{form}</div>{reanalysis}{simulation}{notice}{history}</div>'
+
+
+def complaint_summary(db):
+    rows = db.execute("SELECT id,review_id,text,sku,sentiment,issues,analysis_details FROM reviews ORDER BY id").fetchall()
+    grouped = {}
+    complaint_count = 0
+    for row in rows:
+        result = analysis_details(row)
+        if not result.get("complaint", not result and row["sentiment"] in {"差评", "褒贬混合"}):
+            continue
+        complaint_count += 1
+        labels = dict.fromkeys(row["issues"].split("、")) if row["issues"] else ("具体问题未明确",)
+        for label in labels:
+            grouped.setdefault(label, []).append(row)
+    sections = []
+    for label, reviews in sorted(grouped.items(), key=lambda item: (-len(item[1]), item[0])):
+        references = "".join(
+            f'<li><a href="/review?id={row["id"]}">{h(row["review_id"])}</a> '
+            f'{h(row["text"]) or "（仅图片评价）"}'
+            f'<div class="small">{h(row["sku"])}</div></li>' for row in reviews
+        )
+        sections.append(f'<details class="field"><summary>{h(label)} · {len(reviews)} 条</summary><ul>{references}</ul></details>')
+    return (f'<section class="panel"><h2>差评总结</h2><p>本次记录中有 <strong>{complaint_count}</strong> 条评价含明确负向反馈或待核实投诉。</p>'
+            '<p class="note">仅统计已导入样本。一条评价可涉及多个问题，点击问题可回查原评价。'
+            '疑似误选且正文正向的评价不计入投诉。</p>'
+            + ("".join(sections) or '<p class="empty">暂无可汇总的投诉。</p>') + '</section>')
 
 
 def report(db):
@@ -76,9 +280,10 @@ def report(db):
     pending = db.execute("SELECT count(*) FROM reviews WHERE needs_human=1 AND status!='已解决'").fetchone()[0]
     by_platform = db.execute("SELECT platform,count(*) n FROM reviews GROUP BY platform ORDER BY n DESC").fetchall()
     by_sentiment = db.execute("SELECT sentiment,count(*) n FROM reviews GROUP BY sentiment ORDER BY n DESC").fetchall()
-    by_issue = db.execute("SELECT issues,count(*) n FROM reviews WHERE issues!='' GROUP BY issues ORDER BY n DESC LIMIT 10").fetchall()
     cards = f'<div class="cards"><div class="card"><small>评价总数</small><strong>{total}</strong></div><div class="card urgent"><small>紧急评价</small><strong>{urgent}</strong></div><div class="card"><small>未解决待办</small><strong>{pending}</strong></div></div>'
-    return cards + f'<div class="report-grid"><section class="panel"><h2>平台分布</h2>{table(by_platform,[("platform","平台"),("n","数量")])}</section><section class="panel"><h2>情绪分布</h2>{table(by_sentiment,[("sentiment","情绪"),("n","数量")])}</section><section class="panel"><h2>常见问题组合</h2>{table(by_issue,[("issues","问题"),("n","数量")])}</section><section class="panel"><h2>报告说明</h2><p class="note">统计只基于已导入的本地评价，不能推断全部客户体验或商品缺陷率。接入真实平台后可补充时间趋势与响应时长。</p></section></div>'
+    return (cards + f'<div class="stack">{complaint_summary(db)}<div class="report-grid">'
+            f'<section class="panel"><h2>平台分布</h2>{table(by_platform,[("platform","平台"),("n","数量")])}</section>'
+            f'<section class="panel"><h2>情绪分布</h2>{table(by_sentiment,[("sentiment","情绪"),("n","数量")])}</section></div></div>')
 
 
 def settings(db):
@@ -87,3 +292,4 @@ def settings(db):
     options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
     form = f'''<section class="panel"><h2>平台资料与回复规则</h2><p class="note">按平台维护售后联系路径和经核实的 FAQ；当前所有平台均不启用自动发布。</p><form method="post" action="/settings"><div class="form-grid"><label>平台<select name="platform">{options}</select></label><label>默认店铺<input name="shop" required></label><label>原平台联系路径<input name="contact" required></label><label>负责人<input name="owner"></label></div><label>已核实政策 / FAQ<textarea name="policy"></textarea></label><label>资料说明<textarea name="notes"></textarea></label><button>保存平台资料</button></form><h3>现有资料</h3>{table(rows,[("platform","平台"),("contact","联系路径"),("policy","已核实政策 / FAQ"),("owner","负责人")])}</section>'''
     return f'<div class="stack"><section class="panel"><h2>平台接口与账号授权</h2><p class="note">这里预留每个平台的读取、发送及授权状态。接入前仍使用人工导入和人工发布。</p><div class="platform-grid">{cards}</div></section>{form}</div>'
+
