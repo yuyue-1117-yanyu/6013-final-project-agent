@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 from demo_import import image_path as demo_image_path, import_reviews
 from model import run as analyze_review, settings as model_settings
 from notifications import send_test_alert
-from storage import PLATFORMS, DB_PATH, approve_reply, check_reanalysis, connect, replace_analysis, save_enriched, simulate_reply, update_status
+from storage import PLATFORMS, DB_PATH, approve_reply, check_reanalysis, connect, find_cached_reply, replace_analysis, save_enriched, simulate_reply, update_status
 from ui import h, page as render_page
 import views
 
@@ -104,11 +104,22 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/add":
                 platform = value("platform")
                 text = value("text")
+                shop, review_id = value("shop").strip(), value("review_id").strip()
                 images = fields["images"] if "images" in fields else []
                 images = images if isinstance(images, list) else [images]
                 images = [x for x in images if getattr(x, "filename", None)]
                 if platform not in PLATFORMS or not (text.strip() or images):
                     raise ValueError("请选择有效平台并填写评价文字或图片。")
+                if not shop or not review_id:
+                    raise ValueError("请补充店铺和评价编号。")
+                existing = db.execute(
+                    "SELECT * FROM reviews WHERE platform=? AND shop=? AND review_id=?",
+                    (platform, shop, review_id),
+                ).fetchone()
+                if existing and (existing["approved_reply"] or existing["draft"]):
+                    self.reply(page("评价处理结果", f'<p><a href="/review?id={existing["id"]}">查看数据库中的回复</a></p>',
+                                    "已从数据库读取现有回复，未调用 AI。"))
+                    return
                 if len(images) > 4:
                     raise ValueError("每条评价最多上传 4 张图片。")
                 image_data = []
@@ -121,8 +132,26 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("仅支持 PNG 或 JPEG 图片。")
                     image_data.append((item.filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1], mime, data))
                 setting = db.execute("SELECT contact,policy FROM settings WHERE platform=?", (platform,)).fetchone()
-                result = analyze_review(text, platform, value("shop"), value("product_id"), setting["contact"], setting["policy"], image_data)
-                row_id = save_enriched(db, platform, value("shop"), value("review_id"), value("product_id"), text, image_data, result)
+                config = model_settings()
+                provider = config["MODEL_PROVIDER"].lower() or ("deepseek" if config["DEEPSEEK_API_KEY"] else "openai")
+                use_ai = bool(config["DEEPSEEK_API_KEY"] if provider == "deepseek" else config["OPENAI_API_KEY"])
+                if existing:
+                    saved_images = [
+                        (item["filename"], item["mime"], (DB_PATH.parent / "uploads" / item["local_name"]).read_bytes())
+                        for item in db.execute("SELECT filename,mime,local_name FROM review_images WHERE review_pk=? ORDER BY id", (existing["id"],))
+                    ]
+                    result = analyze_review(existing["text"], platform, shop, existing["product_id"],
+                                            setting["contact"], setting["policy"], saved_images, live=use_ai)
+                    replace_analysis(db, existing["id"], result)
+                    row_id = existing["id"]
+                else:
+                    cached_reply = find_cached_reply(db, platform, shop, value("product_id"), text) if not image_data else ""
+                    result = analyze_review(text, platform, shop, value("product_id"), setting["contact"],
+                                            setting["policy"], image_data, live=use_ai and not cached_reply)
+                    if cached_reply:
+                        result.draft = cached_reply
+                        result.source = "演示规则 · 数据库回复"
+                    row_id = save_enriched(db, platform, shop, review_id, value("product_id"), text, image_data, result)
                 link = f'<p><a href="/review?id={row_id}">查看分析与审核</a></p>' if row_id else ''
                 self.reply(page("评价处理结果", link + '<p><a href="/inbox">返回评价收件箱</a></p>', "已保存。" if row_id else "记录已存在，未重复导入。"))
             elif path == "/import-demo":

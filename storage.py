@@ -37,6 +37,17 @@ def connect(path=DB_PATH):
     db.commit()
     return db
 
+
+def find_cached_reply(db, platform, shop, product_id, text):
+    """Reuse only an exact text match for the same product, shop and platform."""
+    row = db.execute("""SELECT approved_reply,draft FROM reviews
+        WHERE platform=? AND shop=? AND product_id=? AND text=? AND image_names=''
+          AND (approved_reply!='' OR draft!='')
+        ORDER BY (approved_reply!='') DESC,id DESC LIMIT 1""",
+        (platform, shop.strip(), product_id.strip(), text.strip()),
+    ).fetchone()
+    return (row["approved_reply"] or row["draft"]) if row else ""
+
 def save_review(db, platform, shop, review_id, product_id, text, image_names, result):
     if not all((platform.strip(), shop.strip(), review_id.strip())):
         raise ValueError("请补充平台、店铺和评价编号。")
