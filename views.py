@@ -2,6 +2,7 @@
 from urllib.parse import quote
 
 import demo_import
+from analysis_rules import OWNERS, TOPICS
 from storage import PLATFORMS, analysis_details
 from ui import badge, h, review_link, review_row, table
 
@@ -118,11 +119,70 @@ def replies(db):
     return '<p class="note">可审核保存草稿，实际回复由客服在原平台发布。</p><div class="stack">' + rules + sections + '</div>' 
 
 
-def todo(db):
+def assignment_panel(row, routing):
+    department = routing.get("department", "客服")
+    owner = routing.get("owner", OWNERS[department])
+    hours = routing.get("hours", 4)
+    departments = "".join(
+        f'<option value="{h(name)}" data-owner="{h(OWNERS[name])}" '
+        f'{"selected" if name == department else ""}>{h(name)}</option>' for name in OWNERS
+    )
+    deadlines = "".join(f'<option {"selected" if n == hours else ""}>{n} 小时内</option>' for n in (2, 4, 8, 24))
+    collaborators = "、".join(routing.get("collaborators", [])) or "按需协同"
+    return f'''<details class="field" data-assignment>
+<summary>{h(row["status"])} · {h(department)} · {hours} 小时内</summary>
+<p class="note">{h(routing.get("reason") or row["reason"])}。协同建议：{h(collaborators)}。</p>
+<div class="form-grid"><label>建议部门<select name="department">{departments}</select></label>
+<label>演示负责人<input name="owner" value="{h(owner)}" required></label>
+<label>首次处理时限<select name="deadline">{deadlines}</select></label></div>
+<button type="button" data-confirm>模拟确认分派</button><p role="status" data-confirmation></p></details>'''
+
+
+def todo(db, query=None):
     rows = db.execute("SELECT * FROM reviews WHERE needs_human=1 AND status!='已解决' ORDER BY urgent DESC,id DESC LIMIT 100").fetchall()
+    selected = (query or {}).get("department", [""])[0]
+    if selected not in OWNERS:
+        selected = ""
+    categories = [("", "全部"), *((name, name) for name in OWNERS)]
+    tabs = "".join(
+        f'<a class="button secondary" href="/todo{("?department=" + quote(name)) if name else ""}"'
+        f'{" aria-current=page" if name == selected else ""}>{h(label)}</a>' for name, label in categories
+    )
+    items = []
+    for row in rows:
+        routing = analysis_details(row)
+        if selected and routing.get("department", "客服") != selected:
+            continue
+        items.append(review_row(row) + assignment_panel(row, routing))
     options = "".join(f'<option value="{r["id"]}">#{r["id"]} · {h(r["platform"])} · {h(r["review_id"])}</option>' for r in rows)
     form = f'''<section class="panel"><h2>更新处理进度</h2><form method="post" action="/status"><div class="form-grid"><label>评价<select name="id" required>{options}</select></label><label>状态<select name="status"><option>待分派</option><option>处理中</option><option>待客户补充</option><option>已解决</option></select></label></div><label>人工核实结果<textarea name="resolution"></textarea></label><button {"disabled" if not rows else ""}>保存处理进度</button></form></section>'''
-    return f'<div class="stack"><section class="panel"><h2>待办清单 · {len(rows)}</h2><p class="note">紧急事项排在前面；原评价和图片保留在详情页。</p>{"".join(review_row(row) for row in rows) or "<div class=empty>目前没有待处理事项。</div>"}</section>{form}</div>'
+    rules = '<details><summary>查看分派规则</summary><ul>' + "".join(
+        f'<li>{h(topic)} → {h(dept)}，{hours} 小时内</li>' for topic, ((dept, hours), _) in TOPICS.items()
+    ) + ('<li>安全线索 → 产品／质量负责人，2 小时内，客服协同</li>'
+         '<li>反复未解决 → 客服主管，2 小时内</li><li>多标签选择首次处理时限最短的主责部门，其余作为协同建议。</li></ul></details>')
+    script = """
+<script>
+document.querySelectorAll('[data-assignment]').forEach(panel => {
+    const department = panel.querySelector('select[name="department"]');
+    const owner = panel.querySelector('[name="owner"]');
+    const deadline = panel.querySelector('[name="deadline"]');
+    const result = panel.querySelector('[data-confirmation]');
+    department.addEventListener('change', () => {
+        owner.value = department.selectedOptions[0].dataset.owner;
+        result.textContent = '';
+    });
+    [owner, deadline].forEach(input => input.addEventListener('change', () => result.textContent = ''));
+    panel.querySelector('[data-confirm]').addEventListener('click', () => {
+        if (!owner.reportValidity()) return;
+        result.textContent = '演示分派已确认 · ' + department.value + ' / ' + owner.value + ' / ' + deadline.value;
+    });
+});
+</script>"""
+    return (f'<div class="stack"><section class="panel"><h2>待办清单 · {len(items)}</h2>'
+            f'<p class="note">点击待办下的分派行查看建议。时限指首次接手或给出进展，分派面板为课堂模拟。</p>'
+            f'<div class="actions">{tabs}</div>{rules}'
+            + ("".join(items) or '<div class="empty">当前分类暂无待办。</div>')
+            + f'</section>{form}</div>{script}')
 
 
 def detail(db, row):

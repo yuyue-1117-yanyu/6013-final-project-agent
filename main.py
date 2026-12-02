@@ -33,7 +33,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/replies":
                 self.reply(page("回复中心", views.replies(db), path=path, subtitle="区分常规候选、人工确认和待发布回复"))
             elif path == "/todo":
-                self.reply(page("人工待办", views.todo(db), path=path, subtitle="优先处理投诉和判断不清的评价"))
+                self.reply(page("人工待办", views.todo(db, parse_qs(parsed.query)), path=path, subtitle="优先处理投诉和判断不清的评价"))
             elif path == "/report":
                 self.reply(page("反馈报告", views.report(db), path=path, subtitle="汇总多平台反馈与处理进度"))
             elif path == "/settings":
