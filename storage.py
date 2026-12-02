@@ -1,4 +1,5 @@
 """SQLite records and platform settings."""
+import json
 import sqlite3
 from pathlib import Path
 
@@ -26,7 +27,7 @@ def connect(path=DB_PATH):
     }
     additions["reviews"].update({
         field: "TEXT NOT NULL DEFAULT ''"
-        for field in ("sku", "platform_label", "import_source", "source_note")
+        for field in ("sku", "platform_label", "import_source", "source_note", "analysis_details")
     })
     for table, columns in additions.items():
         existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -72,12 +73,12 @@ def save_enriched(db, platform, shop, review_id, product_id, text, images, resul
             local_name = uuid.uuid4().hex + (".png" if mime == "image/png" else ".jpg")
             (upload_dir / local_name).write_bytes(data)
             files.append((filename, mime, local_name))
-        cursor = db.execute("""INSERT INTO reviews(platform,shop,review_id,product_id,text,image_names,sentiment,issues,urgent,needs_human,reason,draft,analysis_source,evidence,observations,missing_info,sku,platform_label,import_source,source_note)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        cursor = db.execute("""INSERT INTO reviews(platform,shop,review_id,product_id,text,image_names,sentiment,issues,urgent,needs_human,reason,draft,analysis_source,evidence,observations,missing_info,sku,platform_label,import_source,source_note,analysis_details)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (platform, shop.strip(), review_id.strip(), product_id.strip(), text.strip(), "、".join(x[0] for x in files),
              result.sentiment, "、".join(result.issues), int(result.urgent), int(result.needs_human), result.reason,
              result.draft, result.source, result.evidence, result.observations, result.missing_info,
-             sku, platform_label, import_source, source_note))
+             sku, platform_label, import_source, source_note, json.dumps(result.details, ensure_ascii=False)))
         row_id = cursor.lastrowid
         for filename, mime, local_name in files:
             db.execute("INSERT INTO review_images(review_pk,filename,mime,local_name) VALUES (?,?,?,?)", (row_id, filename, mime, local_name))
@@ -101,9 +102,11 @@ def approve_reply(db, row_id, reply, reviewer):
 
 def simulate_reply(db, row_id):
     """Classroom-only demonstration; never transmits a platform reply."""
-    row = db.execute("SELECT needs_human,urgent,draft,send_status FROM reviews WHERE id=?", (row_id,)).fetchone()
+    row = db.execute("SELECT needs_human,urgent,draft,send_status,analysis_details,approved_reply FROM reviews WHERE id=?", (row_id,)).fetchone()
     if row is None or row["needs_human"] or row["urgent"] or not row["draft"]:
         raise ValueError("这条评价不适合模拟自动回复，请先人工审核。")
+    if analysis_details(row).get("route", "").startswith("疑似误选") and not row["approved_reply"]:
+        raise ValueError("疑似误选评价须先确认草稿。")
     if row["send_status"] == "模拟已发送":
         raise ValueError("这条评价已模拟处理，请勿重复操作。")
     db.execute("UPDATE reviews SET send_status='模拟已发送' WHERE id=?", (row_id,))
@@ -111,15 +114,23 @@ def simulate_reply(db, row_id):
     db.commit()
 
 
-def replace_analysis(db, row_id, result):
+def analysis_details(row):
+    return json.loads(row["analysis_details"] or "{}")
+
+
+def check_reanalysis(db, row_id):
     row = db.execute("SELECT approved_reply,send_status FROM reviews WHERE id=?", (row_id,)).fetchone()
     if row is None or row["approved_reply"] or row["send_status"] == "模拟已发送":
         raise ValueError("已审核或已模拟发送的评价不能重新分析。")
+
+
+def replace_analysis(db, row_id, result):
+    check_reanalysis(db, row_id)
     db.execute("""UPDATE reviews SET sentiment=?,issues=?,urgent=?,needs_human=?,reason=?,draft=?,
-        analysis_source=?,evidence=?,observations=?,missing_info=? WHERE id=?""",
+        analysis_source=?,evidence=?,observations=?,missing_info=?,analysis_details=? WHERE id=?""",
         (result.sentiment, "、".join(result.issues), int(result.urgent), int(result.needs_human),
          result.reason, result.draft, result.source, result.evidence, result.observations,
-         result.missing_info, row_id))
+         result.missing_info, json.dumps(result.details, ensure_ascii=False), row_id))
     db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)",
                (row_id, "重新分析", result.source))
     db.commit()

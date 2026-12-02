@@ -2,7 +2,7 @@
 from urllib.parse import quote
 
 import demo_import
-from storage import PLATFORMS
+from storage import PLATFORMS, analysis_details
 from ui import badge, h, review_link, review_row, table
 
 
@@ -43,11 +43,13 @@ def demo_export_panel(query):
     duplicates = query.get("demo_duplicates", [""])[0]
     notice = ""
     if added.isdecimal() and duplicates.isdecimal():
-        notice = f'<p class="message" role="status">导入完成：新增 {h(added)} 条，跳过重复 {h(duplicates)} 条。</p>'
+        updated = query.get("demo_updated", ["0"])[0]
+        refresh = f"，更新旧版分析 {h(updated)} 条" if updated.isdecimal() and int(updated) else ""
+        notice = f'<p class="message" role="status">导入完成：新增 {h(added)} 条，跳过重复 {h(duplicates)} 条{refresh}。</p>' 
     return f'''<section class="panel"><h2>导入淘宝演示评价</h2>
 {notice}
 <p>{h(demo_import.SHOP)} · {h(demo_import.PRODUCT_NAME)} · {len(records)} 条</p>
-<p class="note">根据淘宝评价截图整理，模拟商家后台导出。含低星样本和一条带图好评对照。导入使用演示规则，真实图文分析可在详情页单独触发。</p>
+<p class="note">根据淘宝评价截图整理，模拟商家后台导出。含低星样本和一条带图好评对照。导入使用课堂预设分析，配置模型后可在详情页单独触发真实图文分析。</p>
 <form method="post" action="/import-demo"><button>一键导入演示评价</button></form>
 <details style="margin-top:16px"><summary>查看导出预览（{len(records)} 条）</summary>
 <div style="overflow-x:auto"><table><thead><tr><th>演示编号</th><th>商品规格</th>
@@ -90,7 +92,8 @@ def todo(db):
 
 def detail(db, row):
     row_id = row["id"]
-    images = db.execute("SELECT id,filename FROM review_images WHERE review_pk=?", (row_id,)).fetchall()
+    details = analysis_details(row)
+    images = db.execute("SELECT id,filename FROM review_images WHERE review_pk=? ORDER BY id", (row_id,)).fetchall()
     events = db.execute("SELECT action,detail,created_at FROM review_events WHERE review_pk=? ORDER BY id DESC", (row_id,)).fetchall()
     photos = "".join(f'<figure><img src="/image?id={x["id"]}" alt="{h(x["filename"])}"><figcaption>{h(x["filename"])}</figcaption></figure>' for x in images)
     left = f'''<section class="panel"><h2>客户原评价</h2><div class="field"><b>评价文字</b><div class="value">{h(row['text']) or '（仅图片评价）'}</div></div><div class="field"><b>原图</b><div class="images">{photos or '无图片'}</div></div><div class="field"><b>来源信息</b>{h(row['platform'])} · {h(row['shop'])}<br>评价编号：{h(row['review_id'])}<br>商品编号：{h(row['product_id']) or '未提供'}</div></section>'''
@@ -99,13 +102,22 @@ def detail(db, row):
 商品规格：{h(row['sku']) or '未显示'}<br>平台标签：{h(row['platform_label']) or '未显示'}
 <div class="small">{h(row['source_note'])}</div></div>'''
         left = left.removesuffix("</section>") + source + "</section>"
-    right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>判断依据</b><div class="value">{h(row['evidence'] or row['reason'])}</div></div><div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>通知：{h(row['notification_status'])}</div></section>'''
+    evidence = "".join(
+        f'<li><strong>{h(item["label"])}</strong> {h(item["evidence"])}'
+        + (f'（图 {h("、".join(map(str, item["image_numbers"])))}）' if item["image_numbers"] else "") + '</li>'
+        for item in details.get("issues", [])
+    )
+    evidence = f'<ul>{evidence}</ul>' if evidence else ""
+    action = f'<div class="field"><b>建议动作与原因</b>{h(details.get("route"))}<br>{h(row["reason"])}</div>' if details else ""
+    request = f'<div class="field"><b>客户明确诉求</b>{h(details.get("request")) or "未明确提出售后要求"}</div>' if details else ""
+    right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>原文依据与问题标签</b><div class="value">{h(row['evidence'] or row['reason'])}</div>{evidence}</div>{request}{action}<div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>通知：{h(row['notification_status'])}</div></section>'''
     form = f'''<section class="panel"><h2>人工审核回复</h2><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}"><label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
-    reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">配置模型后，可用原评价和已上传图片重新分析一次。此操作会调用图文模型。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}"><button>用模型重新分析</button></form></section>' if row["analysis_source"] == "演示规则" and not row["approved_reply"] else ""
-    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}"><button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" else ""
+    can_reanalyze = row["analysis_source"] in {"课堂预设分析", "演示规则"} and not row["approved_reply"] and row["send_status"] != "模拟已发送"
+    reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">已配置模型时可单独分析这条评价。点击会发送一次模型请求。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}"><button>用模型重新分析</button></form></section>' if can_reanalyze else ""
+    simulation = f'<section class="panel"><h2>课堂模拟自动回复</h2><p class="note">仅更新本地演示状态，不向平台发送。</p><form method="post" action="/simulate"><input type="hidden" name="id" value="{row_id}"><button>模拟发送常规回复</button></form></section>' if not row["needs_human"] and row["draft"] and row["send_status"] != "模拟已发送" and (not details.get("route", "").startswith("疑似误选") or row["approved_reply"]) else ""
     notice = f'<section class="panel"><h2>紧急事项提醒</h2><p class="note">仅在配置飞书测试群 Webhook 且点击按钮后发送。</p><form method="post" action="/notify"><input type="hidden" name="id" value="{row_id}"><button>发送测试群提醒</button></form></section>' if row["urgent"] else ""
     history = f'<section class="panel"><h2>处理记录</h2>{table(events, [("created_at","时间"),("action","动作"),("detail","说明")])}</section>'
-    return f'<a class="back" href="/inbox">← 返回评价收件箱</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p><div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px">{reanalysis}{form}{simulation}{notice}{history}</div>'
+    return f'<a class="back" href="/inbox">← 返回评价收件箱</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p><div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px"><div id="reply-audit">{form}</div>{reanalysis}{simulation}{notice}{history}</div>'
 
 
 def report(db):
