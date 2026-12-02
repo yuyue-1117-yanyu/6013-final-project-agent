@@ -77,10 +77,45 @@ def inbox(db, query):
 
 
 def replies(db):
-    candidates = db.execute("SELECT * FROM reviews WHERE needs_human=0 AND draft!='' AND send_status!='模拟已发送' ORDER BY id DESC LIMIT 50").fetchall()
-    review = db.execute("SELECT * FROM reviews WHERE needs_human=1 AND draft!='' AND approved_reply='' ORDER BY urgent DESC,id DESC LIMIT 50").fetchall()
-    approved = db.execute("SELECT * FROM reviews WHERE approved_reply!='' ORDER BY id DESC LIMIT 50").fetchall()
-    return f'''<div class="message">当前没有平台发送接口。这里的“可自动回复”只表示内容符合初步条件，仍需按平台规则核对；不会真正发布。</div><div class="stack"><section class="panel"><h2>常规回复候选 · {len(candidates)}</h2><p class="note">简单好评等候选。企业确认模板和平台权限后，才可启用自动发送。</p>{"".join(review_row(row) for row in candidates) or "<div class=empty>暂无候选回复。</div>"}</section><section class="panel"><h2>待人工确认 · {len(review)}</h2>{"".join(review_row(row) for row in review) or "<div class=empty>暂无待确认草稿。</div>"}</section><section class="panel"><h2>已审核，待人工发布 · {len(approved)}</h2>{"".join(review_row(row) for row in approved) or "<div class=empty>暂无已审核回复。</div>"}</section></div>'''
+    rows = db.execute("SELECT * FROM reviews WHERE draft!='' OR approved_reply!='' ORDER BY urgent DESC,id DESC").fetchall()
+    groups = {
+        "常规回复候选": [], "疑似误选 · 发布前确认": [],
+        "人工确认与跟进": [], "已审核，待人工发布": [], "已模拟发送": [],
+    }
+    for row in rows:
+        details = analysis_details(row)
+        route = details.get("route", "")
+        if row["send_status"] == "模拟已发送":
+            group = "已模拟发送"
+        elif row["approved_reply"]:
+            group = "已审核，待人工发布"
+        elif route.startswith("疑似误选"):
+            group = "疑似误选 · 发布前确认"
+        elif row["needs_human"]:
+            group = "人工确认与跟进"
+        else:
+            group = "常规回复候选"
+        groups[group].append(
+            f'<article class="field"><div class="detail-columns"><div><b>原评价</b>'
+            f'<p>{h(row["text"]) or "（仅图片评价）"}</p><span class="small">{h(row["review_id"])} · '
+            f'{h(row["platform_label"] or row["sentiment"])}</span></div><div><b>回复草稿</b>'
+            f'<div class="draft">{h(row["approved_reply"] or row["draft"])}</div></div></div>'
+            f'<div class="actions">{badge(route or group, bool(row["urgent"]))} '
+            f'<span class="note">{h(row["reason"])}</span> '
+            f'<a href="/review?id={row["id"]}#reply-audit">查看并审核</a></div></article>'
+        )
+    sections = "".join(
+        f'<section class="panel"><h2>{h(title)} · {len(cards)}</h2>'
+        f'{ "".join(cards) if cards else "<div class=empty>暂无记录。</div>"}</section>'
+        for title, cards in groups.items()
+    )
+    rules = ("<details class='panel'><summary>查看回复与分流规则</summary><ul>"
+             "<li>正文正向且无投诉 → 生成具体致谢草稿。</li>"
+             "<li>平台标签偏低但正文明确正向 → 生成疑似误选话术，发布前人工确认。</li>"
+             "<li>具体投诉、售后请求或图文冲突 → 生成核实草稿并进入人工待办。</li>"
+             "<li>安全线索或反复未解决 → 优先人工待办。</li>"
+             "<li>仅表达笼统不满 → 生成询问具体体验的草稿。</li></ul></details>")
+    return '<p class="note">可审核保存草稿，实际回复由客服在原平台发布。</p><div class="stack">' + rules + sections + '</div>' 
 
 
 def todo(db):
