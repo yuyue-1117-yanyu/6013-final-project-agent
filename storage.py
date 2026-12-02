@@ -24,6 +24,10 @@ def connect(path=DB_PATH):
         "reviews": {"analysis_source": "TEXT NOT NULL DEFAULT '演示规则'", "evidence": "TEXT NOT NULL DEFAULT ''", "observations": "TEXT NOT NULL DEFAULT ''", "missing_info": "TEXT NOT NULL DEFAULT ''", "approved_reply": "TEXT NOT NULL DEFAULT ''", "notification_status": "TEXT NOT NULL DEFAULT '未通知'"},
         "settings": {"policy": "TEXT NOT NULL DEFAULT ''"},
     }
+    additions["reviews"].update({
+        field: "TEXT NOT NULL DEFAULT ''"
+        for field in ("sku", "platform_label", "import_source", "source_note")
+    })
     for table, columns in additions.items():
         existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         for name, definition in columns.items():
@@ -51,7 +55,8 @@ def update_status(db, row_id, status, resolution):
     db.commit()
 
 
-def save_enriched(db, platform, shop, review_id, product_id, text, images, result):
+def save_enriched(db, platform, shop, review_id, product_id, text, images, result,
+                  *, sku="", platform_label="", import_source="", source_note=""):
     """Save analysis and image bytes atomically; return new row ID or None."""
     import uuid
     from pathlib import Path
@@ -67,11 +72,12 @@ def save_enriched(db, platform, shop, review_id, product_id, text, images, resul
             local_name = uuid.uuid4().hex + (".png" if mime == "image/png" else ".jpg")
             (upload_dir / local_name).write_bytes(data)
             files.append((filename, mime, local_name))
-        cursor = db.execute("""INSERT INTO reviews(platform,shop,review_id,product_id,text,image_names,sentiment,issues,urgent,needs_human,reason,draft,analysis_source,evidence,observations,missing_info)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        cursor = db.execute("""INSERT INTO reviews(platform,shop,review_id,product_id,text,image_names,sentiment,issues,urgent,needs_human,reason,draft,analysis_source,evidence,observations,missing_info,sku,platform_label,import_source,source_note)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (platform, shop.strip(), review_id.strip(), product_id.strip(), text.strip(), "、".join(x[0] for x in files),
              result.sentiment, "、".join(result.issues), int(result.urgent), int(result.needs_human), result.reason,
-             result.draft, result.source, result.evidence, result.observations, result.missing_info))
+             result.draft, result.source, result.evidence, result.observations, result.missing_info,
+             sku, platform_label, import_source, source_note))
         row_id = cursor.lastrowid
         for filename, mime, local_name in files:
             db.execute("INSERT INTO review_images(review_pk,filename,mime,local_name) VALUES (?,?,?,?)", (row_id, filename, mime, local_name))
@@ -117,3 +123,4 @@ def replace_analysis(db, row_id, result):
     db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)",
                (row_id, "重新分析", result.source))
     db.commit()
+

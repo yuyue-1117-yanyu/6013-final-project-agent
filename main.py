@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from agent import analyze
+from demo_import import image_path as demo_image_path, import_reviews
 from model import run as analyze_review, settings as model_settings
 from notifications import send_test_alert
 from storage import PLATFORMS, DB_PATH, approve_reply, connect, replace_analysis, save_review, save_enriched, simulate_reply, update_status
@@ -50,6 +51,17 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.reply(page("评价详情", views.detail(db, row), path=path,
                                 subtitle="核对原文、图片、分析依据和回复"))
+            elif path == "/demo-image":
+                image = demo_image_path(parse_qs(parsed.query).get("name", [""])[0])
+                if image is None or not image.is_file():
+                    self.send_error(404)
+                    return
+                data = image.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             elif path == "/image":
                 try:
                     image_id = int(parse_qs(parsed.query).get("id", ["0"])[0])
@@ -109,6 +121,11 @@ class Handler(BaseHTTPRequestHandler):
                 row_id = save_enriched(db, platform, value("shop"), value("review_id"), value("product_id"), text, image_data, result)
                 link = f'<p><a href="/review?id={row_id}">查看分析与审核</a></p>' if row_id else ''
                 self.reply(page("评价处理结果", link + '<p><a href="/inbox">返回评价收件箱</a></p>', "已保存。" if row_id else "记录已存在，未重复导入。"))
+            elif path == "/import-demo":
+                added, duplicates = import_reviews(db)
+                self.send_response(303)
+                self.send_header("Location", f"/inbox?demo_added={added}&demo_duplicates={duplicates}")
+                self.end_headers()
             elif path == "/import":
                 file = fields["csv"] if "csv" in fields else None
                 if file is None or not getattr(file, "filename", None):
@@ -194,3 +211,4 @@ if __name__ == "__main__":
     connect().close()
     print("打开 http://127.0.0.1:8501")
     HTTPServer(("127.0.0.1", 8501), Handler).serve_forever()
+

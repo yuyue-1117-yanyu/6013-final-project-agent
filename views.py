@@ -1,6 +1,7 @@
 """Read-only page builders for the six-page ReviewCare prototype."""
 from urllib.parse import quote
 
+import demo_import
 from storage import PLATFORMS
 from ui import badge, h, review_link, review_row, table
 
@@ -22,6 +23,38 @@ def dashboard(db):
     return f'<div class="cards">{cards}</div><div class="columns"><section class="panel"><h2>最新评价</h2>{"".join(review_row(row) for row in rows) or "<div class=empty>还没有评价。前往评价收件箱导入。</div>"}<div class="actions"><a class="button secondary" href="/inbox">查看全部评价</a></div></section><section class="panel"><h2>问题概览</h2>{bars or "<div class=empty>导入评价后显示问题分布。</div>"}<p class="note">统计来自本地记录；回复发送与问题解决分开跟踪。</p></section></div>'
 
 
+def demo_export_panel(query):
+    records = demo_import.rows()
+    sample_rows = []
+    for row in records:
+        photos = "".join(
+            f'<a href="/demo-image?name={quote(name)}" target="_blank" rel="noopener">'
+            f'<img src="/demo-image?name={quote(name)}" alt="评价附件 {i}" '
+            'width="56" height="56" loading="lazy" style="object-fit:contain"></a> '
+            for i, name in enumerate(row["images"], 1)
+        ) or "—"
+        note = f'<div class="small">{h(row["source_note"])}</div>' if row["source_note"] else ""
+        sample_rows.append(
+            f'<tr><td>{h(row["review_id"])}</td><td>{h(row["sku"])}</td>'
+            f'<td>{h(row["platform_label"]) or "—"}</td><td>{h(row["text"])}{note}</td>'
+            f'<td>{photos}</td></tr>'
+        )
+    added = query.get("demo_added", [""])[0]
+    duplicates = query.get("demo_duplicates", [""])[0]
+    notice = ""
+    if added.isdecimal() and duplicates.isdecimal():
+        notice = f'<p class="message" role="status">导入完成：新增 {h(added)} 条，跳过重复 {h(duplicates)} 条。</p>'
+    return f'''<section class="panel"><h2>导入淘宝演示评价</h2>
+{notice}
+<p>{h(demo_import.SHOP)} · {h(demo_import.PRODUCT_NAME)} · {len(records)} 条</p>
+<p class="note">根据淘宝评价截图整理，模拟商家后台导出。含低星样本和一条带图好评对照。导入使用演示规则，真实图文分析可在详情页单独触发。</p>
+<form method="post" action="/import-demo"><button>一键导入演示评价</button></form>
+<details style="margin-top:16px"><summary>查看导出预览（{len(records)} 条）</summary>
+<div style="overflow-x:auto"><table><thead><tr><th>演示编号</th><th>商品规格</th>
+<th>平台标签</th><th>评价文字</th><th>对应图片</th></tr></thead>
+<tbody>{"".join(sample_rows)}</tbody></table></div></details></section>'''
+
+
 def inbox(db, query):
     platform = query.get("platform", [""])[0]
     sentiment = query.get("sentiment", [""])[0]
@@ -38,7 +71,7 @@ def inbox(db, query):
     options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
     image_fields = ''.join(f'<label class="image-slot" {"hidden" if number > 1 else ""}>图片 {number}（可选）<input name="images" type="file" accept=".jpg,.jpeg,.png"></label>' for number in range(1, 5))
     add = f'''<section class="panel"><h2>录入评价</h2><p class="note">平台接口尚未接入，当前通过文字、图片或 CSV 导入。</p><form method="post" action="/add" enctype="multipart/form-data"><div class="form-grid"><label>平台<select name="platform">{options}</select></label><label>店铺或账号<input name="shop" value="课堂模拟店铺" required></label><label>评价编号<input name="review_id" required></label><label>商品编号<input name="product_id"></label></div><label>评价文字<textarea name="text" rows="3"></textarea></label><div class="form-grid" id="review-images">{image_fields}</div><p class="note">选好图片后会显示下一张，最多 4 张；单张不超过 5 MB。</p><button>分析并保存</button></form><h3>批量导入 CSV</h3><p class="note">需包含 platform、shop、review_id、text 列；批量导入使用演示规则。</p><form method="post" action="/import" enctype="multipart/form-data"><div class="actions"><input type="file" name="csv" accept=".csv" required><button>导入</button></div></form></section><script>(function(){{const slots=[...document.querySelectorAll('#review-images .image-slot')];slots.forEach((slot,index)=>{{const input=slot.querySelector('input');input.addEventListener('change',()=>{{if(input.files.length&&index+1<slots.length)slots[index+1].hidden=false;if(!input.files.length)for(let next=index+1;next<slots.length;next++){{slots[next].querySelector('input').value='';slots[next].hidden=true}}}})}})}})();</script>'''
-    return f'<div class="stack"><section class="panel"><h2>评价列表</h2>{filters}{"".join(review_row(row) for row in rows) or "<div class=empty>当前筛选条件下暂无评价。</div>"}</section>{add}</div>'
+    return f'<div class="stack">{demo_export_panel(query)}<section class="panel"><h2>评价列表</h2>{filters}{"".join(review_row(row) for row in rows) or "<div class=empty>当前筛选条件下暂无评价。</div>"}</section>{add}</div>'
 
 
 def replies(db):
@@ -61,6 +94,11 @@ def detail(db, row):
     events = db.execute("SELECT action,detail,created_at FROM review_events WHERE review_pk=? ORDER BY id DESC", (row_id,)).fetchall()
     photos = "".join(f'<figure><img src="/image?id={x["id"]}" alt="{h(x["filename"])}"><figcaption>{h(x["filename"])}</figcaption></figure>' for x in images)
     left = f'''<section class="panel"><h2>客户原评价</h2><div class="field"><b>评价文字</b><div class="value">{h(row['text']) or '（仅图片评价）'}</div></div><div class="field"><b>原图</b><div class="images">{photos or '无图片'}</div></div><div class="field"><b>来源信息</b>{h(row['platform'])} · {h(row['shop'])}<br>评价编号：{h(row['review_id'])}<br>商品编号：{h(row['product_id']) or '未提供'}</div></section>'''
+    if row["import_source"]:
+        source = f'''<div class="field"><b>导入信息</b>{h(row['import_source'])}<br>
+商品规格：{h(row['sku']) or '未显示'}<br>平台标签：{h(row['platform_label']) or '未显示'}
+<div class="small">{h(row['source_note'])}</div></div>'''
+        left = left.removesuffix("</section>") + source + "</section>"
     right = f'''<section class="panel"><h2>Agent 分析与回复</h2><div class="field"><b>判断结果</b>{badge(row['sentiment'])} {badge(row['issues'] or '未识别问题', bool(row['urgent']))} {badge('紧急' if row['urgent'] else '普通')}<div class="small">分析来源：{h(row['analysis_source'])}</div></div><div class="field"><b>判断依据</b><div class="value">{h(row['evidence'] or row['reason'])}</div></div><div class="field"><b>图片观察</b><div class="value">{h(row['observations']) or '无'}</div></div><div class="field"><b>缺少的信息</b><div class="value">{h(row['missing_info']) or '无'}</div></div><div class="field"><b>建议回复</b><div class="draft">{h(row['draft']) or '等待人工拟定'}</div></div><div class="field"><b>审核后回复</b><div class="value">{h(row['approved_reply']) or '尚未审核'}</div></div><div class="field"><b>处理状态</b>回复：{h(row['send_status'])}<br>问题：{h(row['status'])}<br>通知：{h(row['notification_status'])}</div></section>'''
     form = f'''<section class="panel"><h2>人工审核回复</h2><form method="post" action="/approve"><input type="hidden" name="id" value="{row_id}"><label>审核人<input name="reviewer" required></label><label>确认后的回复<textarea name="reply" rows="4" required>{h(row['approved_reply'] or row['draft'])}</textarea></label><button>保存待发布回复</button></form><p class="note">保存后由人员在原平台发布；不会自动发送。</p></section>'''
     reanalysis = f'<section class="panel"><h2>重新分析</h2><p class="note">配置模型后，可用原评价和已上传图片重新分析一次。此操作会调用图文模型。</p><form method="post" action="/reanalyze"><input type="hidden" name="id" value="{row_id}"><button>用模型重新分析</button></form></section>' if row["analysis_source"] == "演示规则" and not row["approved_reply"] else ""
@@ -87,3 +125,4 @@ def settings(db):
     options = "".join(f'<option>{h(p)}</option>' for p in PLATFORMS)
     form = f'''<section class="panel"><h2>平台资料与回复规则</h2><p class="note">按平台维护售后联系路径和经核实的 FAQ；当前所有平台均不启用自动发布。</p><form method="post" action="/settings"><div class="form-grid"><label>平台<select name="platform">{options}</select></label><label>默认店铺<input name="shop" required></label><label>原平台联系路径<input name="contact" required></label><label>负责人<input name="owner"></label></div><label>已核实政策 / FAQ<textarea name="policy"></textarea></label><label>资料说明<textarea name="notes"></textarea></label><button>保存平台资料</button></form><h3>现有资料</h3>{table(rows,[("platform","平台"),("contact","联系路径"),("policy","已核实政策 / FAQ"),("owner","负责人")])}</section>'''
     return f'<div class="stack"><section class="panel"><h2>平台接口与账号授权</h2><p class="note">这里预留每个平台的读取、发送及授权状态。接入前仍使用人工导入和人工发布。</p><div class="platform-grid">{cards}</div></section>{form}</div>'
+
