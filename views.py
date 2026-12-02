@@ -215,15 +215,42 @@ def detail(db, row):
     return f'<a class="back" href="/inbox">← 返回评价收件箱</a><p class="kicker">{h(row["platform"])} · {h(row["shop"])} · 评价 #{h(row["review_id"])}</p><div class="detail-columns">{left}{right}</div><div class="stack" style="margin-top:16px"><div id="reply-audit">{form}</div>{reanalysis}{simulation}{notice}{history}</div>'
 
 
+def complaint_summary(db):
+    rows = db.execute("SELECT id,review_id,text,sku,sentiment,issues,analysis_details FROM reviews ORDER BY id").fetchall()
+    grouped = {}
+    complaint_count = 0
+    for row in rows:
+        result = analysis_details(row)
+        if not result.get("complaint", not result and row["sentiment"] in {"差评", "褒贬混合"}):
+            continue
+        complaint_count += 1
+        labels = dict.fromkeys(row["issues"].split("、")) if row["issues"] else ("具体问题未明确",)
+        for label in labels:
+            grouped.setdefault(label, []).append(row)
+    sections = []
+    for label, reviews in sorted(grouped.items(), key=lambda item: (-len(item[1]), item[0])):
+        references = "".join(
+            f'<li><a href="/review?id={row["id"]}">{h(row["review_id"])}</a> '
+            f'{h(row["text"]) or "（仅图片评价）"}'
+            f'<div class="small">{h(row["sku"])}</div></li>' for row in reviews
+        )
+        sections.append(f'<details class="field"><summary>{h(label)} · {len(reviews)} 条</summary><ul>{references}</ul></details>')
+    return (f'<section class="panel"><h2>差评总结</h2><p>本次记录中有 <strong>{complaint_count}</strong> 条评价含明确负向反馈或待核实投诉。</p>'
+            '<p class="note">仅统计已导入样本。一条评价可涉及多个问题，点击问题可回查原评价。'
+            '疑似误选且正文正向的评价不计入投诉。</p>'
+            + ("".join(sections) or '<p class="empty">暂无可汇总的投诉。</p>') + '</section>')
+
+
 def report(db):
     total = db.execute("SELECT count(*) FROM reviews").fetchone()[0]
     urgent = db.execute("SELECT count(*) FROM reviews WHERE urgent=1").fetchone()[0]
     pending = db.execute("SELECT count(*) FROM reviews WHERE needs_human=1 AND status!='已解决'").fetchone()[0]
     by_platform = db.execute("SELECT platform,count(*) n FROM reviews GROUP BY platform ORDER BY n DESC").fetchall()
     by_sentiment = db.execute("SELECT sentiment,count(*) n FROM reviews GROUP BY sentiment ORDER BY n DESC").fetchall()
-    by_issue = db.execute("SELECT issues,count(*) n FROM reviews WHERE issues!='' GROUP BY issues ORDER BY n DESC LIMIT 10").fetchall()
     cards = f'<div class="cards"><div class="card"><small>评价总数</small><strong>{total}</strong></div><div class="card urgent"><small>紧急评价</small><strong>{urgent}</strong></div><div class="card"><small>未解决待办</small><strong>{pending}</strong></div></div>'
-    return cards + f'<div class="report-grid"><section class="panel"><h2>平台分布</h2>{table(by_platform,[("platform","平台"),("n","数量")])}</section><section class="panel"><h2>情绪分布</h2>{table(by_sentiment,[("sentiment","情绪"),("n","数量")])}</section><section class="panel"><h2>常见问题组合</h2>{table(by_issue,[("issues","问题"),("n","数量")])}</section><section class="panel"><h2>报告说明</h2><p class="note">统计只基于已导入的本地评价，不能推断全部客户体验或商品缺陷率。接入真实平台后可补充时间趋势与响应时长。</p></section></div>'
+    return (cards + f'<div class="stack">{complaint_summary(db)}<div class="report-grid">'
+            f'<section class="panel"><h2>平台分布</h2>{table(by_platform,[("platform","平台"),("n","数量")])}</section>'
+            f'<section class="panel"><h2>情绪分布</h2>{table(by_sentiment,[("sentiment","情绪"),("n","数量")])}</section></div></div>')
 
 
 def settings(db):
