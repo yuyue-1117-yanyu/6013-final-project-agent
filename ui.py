@@ -35,10 +35,12 @@ def review_link(row):
     return f'/review?id={int(row["id"])}'
 
 
-def review_row(row):
+def review_row(row, *, href=None, department=""):
     body = h((row["text"] or "（仅图片评价）")[:120])
     status = "紧急" if row["urgent"] else row["status"]
-    return f'<div class="list-row"><div>{badge(row["platform"])}</div><div><a class="title" href="{review_link(row)}">{body}</a><div class="small">{h(row["shop"])} · {h(row["review_id"])} · {h(row["sentiment"])} · {h(row["issues"] or "未识别问题")}</div></div><div>{badge(status, bool(row["urgent"]))}</div></div>'
+    department_label = f'<div class="small">{h(department)}</div>' if department else ""
+    href = h(href or review_link(row))
+    return f'<div class="list-row"><div>{badge(row["platform"])}{department_label}</div><div><a class="title" href="{href}">{body}</a><div class="small">{h(row["shop"])} · {h(row["review_id"])} · {h(row["sentiment"])} · {h(row["issues"] or "未识别问题")}</div></div><div>{badge(status, bool(row["urgent"]))}</div></div>'
 
 
 def table(rows, columns):
@@ -48,3 +50,4 @@ def table(rows, columns):
     head = "".join("<th>" + h(label) + "</th>" for _, label in columns)
     body = "".join("<tr>" + "".join("<td>" + h(row[key]) + "</td>" for key, _ in columns) + "</tr>" for row in rows)
     return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+

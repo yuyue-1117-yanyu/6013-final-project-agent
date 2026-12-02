@@ -33,7 +33,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/replies":
                 self.reply(page("回复中心", views.replies(db), path=path, subtitle="区分常规候选、人工确认和待发布回复"))
             elif path == "/todo":
-                self.reply(page("人工待办", views.todo(db), path=path, subtitle="优先处理投诉和判断不清的评价"))
+                self.reply(page("人工待办", views.todo(db, parse_qs(parsed.query)), path=path, subtitle="优先处理投诉和判断不清的评价"))
             elif path == "/report":
                 self.reply(page("反馈报告", views.report(db), path=path, subtitle="汇总多平台反馈与处理进度"))
             elif path == "/settings":
@@ -48,7 +48,9 @@ class Handler(BaseHTTPRequestHandler):
                 if row is None:
                     self.send_error(404)
                     return
-                self.reply(page("评价详情", views.detail(db, row), path=path,
+                query = parse_qs(parsed.query)
+                from_todo, _ = views.todo_context(query)
+                self.reply(page("评价详情", views.detail(db, row, query), path="/todo" if from_todo else path,
                                 subtitle="核对原文、图片、分析依据和回复"))
             elif path == "/demo-image":
                 image = demo_image_path(parse_qs(parsed.query).get("name", [""])[0])
@@ -93,6 +95,9 @@ class Handler(BaseHTTPRequestHandler):
         def value(name):
             field = fields[name] if name in fields else None
             return field.value if field is not None and isinstance(field.value, str) else ""
+        def detail_return_url(row_id):
+            return views.detail_url(row_id, value("from") == "todo", value("department"))
+
         path = urlparse(self.path).path
         db = connect()
         try:
@@ -156,11 +161,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/approve":
                 row_id = int(value("id"))
                 approve_reply(db, row_id, value("reply"), value("reviewer"))
-                self.reply(page("人工审核", f'<p><a href="/review?id={row_id}">返回评价详情</a></p>', "已保存待人工发布的回复。"))
+                self.reply(page("人工审核", f'<p><a href="{h(detail_return_url(row_id))}">返回评价详情</a></p>', "已保存待人工发布的回复。"))
             elif path == "/simulate":
                 row_id = int(value("id"))
                 simulate_reply(db, row_id)
-                self.reply(page("模拟自动回复", f'<p><a href="/review?id={row_id}">返回评价详情</a></p>', "已模拟处理；没有向平台发送。"))
+                self.reply(page("模拟自动回复", f'<p><a href="{h(detail_return_url(row_id))}">返回评价详情</a></p>', "已模拟处理；没有向平台发送。"))
             elif path == "/reanalyze":
                 row_id = int(value("id"))
                 row = db.execute("SELECT * FROM reviews WHERE id=?", (row_id,)).fetchone()
@@ -182,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
                                         sku=row["sku"], live=True)
                 replace_analysis(db, row_id, result)
                 self.send_response(303)
-                self.send_header("Location", f"/review?id={row_id}")
+                self.send_header("Location", detail_return_url(row_id))
                 self.end_headers()
             elif path == "/notify":
                 row_id = int(value("id"))
@@ -193,7 +198,7 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("UPDATE reviews SET notification_status='已通知测试群' WHERE id=?", (row_id,))
                 db.execute("INSERT INTO review_events(review_pk,action,detail) VALUES (?,?,?)", (row_id, "测试群通知", "飞书 Webhook 已确认"))
                 db.commit()
-                self.reply(page("测试群通知", f'<p><a href="/review?id={row_id}">返回评价详情</a></p>', "测试群通知已发送。"))
+                self.reply(page("测试群通知", f'<p><a href="{h(detail_return_url(row_id))}">返回评价详情</a></p>', "测试群通知已发送。"))
             elif path == "/settings":
                 if value("platform") not in PLATFORMS or not value("shop").strip() or not value("contact").strip():
                     raise ValueError("请选择有效平台并填写店铺与联系路径。")
@@ -203,7 +208,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_error(404)
         except (ValueError, UnicodeDecodeError, RuntimeError) as exc:
-            self.reply(page("操作未完成", '<p><a href="/inbox">返回评价收件箱</a></p>', str(exc)), status=400)
+            back = '<p><a href="/inbox">返回评价收件箱</a></p>'
+            if value("from") == "todo" and value("id").isascii() and value("id").isdigit():
+                back = f'<p><a href="{h(detail_return_url(value("id")))}">返回评价详情</a></p>'
+            self.reply(page("操作未完成", back, str(exc)), status=400)
         finally:
             db.close()
 
